@@ -1,0 +1,7 @@
+.pytest_cache/
+__pycache__/
+*.egg-info/
+.agents/
+.codex/
+config.yaml
+configs/config.yaml
