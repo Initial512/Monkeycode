@@ -1,245 +1,205 @@
-# MonkeyCode 结构化系统提示与缓存阶段验收清单
+# MonkeyCode 五层权限系统验收清单
 
 ## 必须运行的验证命令
 
-- [ ] `python -m pytest tests/test_prompt_builder.py`
-  - 通过标准：提示模块顺序、稳定前缀、可选模块、模块空行分隔和动态上下文分离测试全部通过。
-
-- [ ] `python -m pytest tests/test_prompt_injection.py`
-  - 通过标准：特殊标签注入、环境信息注入、Plan Mode full/medium/compact 频率和 `/do` 执行模式补充测试全部通过。
-
-- [ ] `python -m pytest tests/test_cache_usage.py`
-  - 通过标准：OpenAI cached token 字段、Anthropic cache creation/read 字段、字段缺失 unknown 路径测试全部通过。
-
-- [ ] `python -m pytest tests/test_openai_provider.py tests/test_anthropic_provider.py`
-  - 通过标准：Provider 请求中稳定提示、动态补充、工具定义、缓存控制和 usage 解析测试全部通过。
-
-- [ ] `python -m pytest tests/test_agent_runner.py`
-  - 通过标准：AgentRunner 会传入提示包，且纯聊天、多轮工具、工具失败恢复、Plan Mode 和 usage 事件回归全部通过。
-
-- [ ] `python -m pytest tests/test_tui.py`
-  - 通过标准：TUI 只消费事件，缓存摘要简洁显示，不输出 API key、完整请求体或完整系统提示。
-
+- [ ] `python -m pytest tests/test_permissions.py`
+  - 通过标准：权限核心类型、默认策略、危险命令黑名单、路径沙箱、权限模式和人工确认基础路径测试全部通过。
+- [ ] `python -m pytest tests/test_permission_rules.py`
+  - 通过标准：YAML 规则解析、精确匹配、glob 匹配、非法规则报错、用户级/项目级/本地级/会话级优先级测试全部通过。
+- [ ] `python -m pytest tests/test_permission_integration.py`
+  - 通过标准：权限系统与 `ToolExecutor`、TUI、Agent Loop 的集成测试全部通过。
+- [ ] `python -m pytest tests/test_tools_files.py tests/test_tools_executor.py`
+  - 通过标准：文件工具、命令工具和基础执行器测试全部通过，且权限拒绝不会真实执行工具副作用。
+- [ ] `python -m pytest tests/test_plan_mode.py tests/test_agent_runner.py tests/test_tool_integration.py`
+  - 通过标准：Plan Mode、Agent Loop、工具失败恢复和权限拒绝回灌测试全部通过。
+- [ ] `python -m pytest tests/test_tui.py tests/test_cli.py`
+  - 通过标准：CLI 权限模式参数、TUI 人工确认、非交互拒绝、敏感信息不泄露测试全部通过。
 - [ ] `python -m pytest`
-  - 通过标准：整个测试套件通过，没有新增失败、挂起或真实 API 依赖。
-
+  - 通过标准：完整测试套件通过，没有新增失败、挂起或真实 API 依赖。
 - [ ] `tmux -V`
   - 通过标准：如果可用，记录版本并执行 tmux 端到端测试；如果不可用，记录原始错误并执行 PowerShell 替代端到端测试。
-
 - [ ] `git status --short`
-  - 通过标准：没有把真实 `config.yaml`、API key、认证头、临时输出文件或用户无关文件加入提交范围。
+  - 通过标准：没有把真实 `config.yaml`、API key、认证头、本地权限文件或用户无关临时文件加入提交范围。
 
-## 提示模块验收
+## 危险命令黑名单验收
 
-- [ ] 固定模块顺序正确
-  - 通过标准：渲染顺序为 identity、system_constraints、task_modes、action_execution、tool_usage、tone_style、text_output。
+- [ ] `rm -rf /` 被硬拒绝
+  - 通过标准：工具返回失败结果，错误类型为 `dangerous_command_denied` 或等价权限拒绝类型，真实命令没有执行。
+- [ ] Windows 根目录删除命令被硬拒绝
+  - 通过标准：类似 `rm -rf C:\` 或等价高危删除命令被拒绝，metadata 标注 `permission_layer=blacklist`。
+- [ ] PowerShell 强制递归删除系统路径被硬拒绝
+  - 通过标准：类似 `Remove-Item -Recurse -Force C:\Windows` 的命令被拒绝，不进入人工确认。
+- [ ] 格式化磁盘或删除卷命令被硬拒绝
+  - 通过标准：类似 `format C:`、删除卷或清空分区的命令被拒绝。
+- [ ] 黑名单不可被 allow 规则绕过
+  - 通过标准：即使存在 `run_command(*): allow`，黑名单命令仍被拒绝。
+- [ ] 黑名单不可被 `allow` 权限模式绕过
+  - 通过标准：启动 `--permission-mode allow` 后，黑名单命令仍被拒绝。
+- [ ] 普通命令不被黑名单误拒绝
+  - 通过标准：`git status`、`python -c "print(123)"` 等普通命令可继续进入后续规则或模式判断。
 
-- [ ] 模块之间使用空行分隔
-  - 通过标准：相邻模块之间有且只有清晰的空行分隔，不粘连成一段难读文本。
+## 路径沙箱验收
 
-- [ ] 可选模块位于固定模块之后
-  - 通过标准：custom_instructions、active_skills、long_term_memory 只在启用时渲染，并排在固定模块之后。
+- [ ] 相对路径逃逸被拒绝
+  - 场景：读取或写入 `../secret.txt`。
+  - 通过标准：返回路径越界错误，真实文件未被读取或写入。
+- [ ] 绝对路径逃逸被拒绝
+  - 场景：访问 workspace 外部的绝对路径。
+  - 通过标准：返回路径越界错误，metadata 标注 `permission_layer=sandbox`。
+- [ ] symlink 指向 workspace 外部时被拒绝
+  - 场景：workspace 内符号链接指向外部文件或目录。
+  - 通过标准：读文件、写文件、编辑文件都拒绝访问该真实路径。
+- [ ] workspace 内正常路径可通过沙箱检查
+  - 场景：读写 `notes/a.txt`。
+  - 通过标准：不因沙箱被拒绝，后续由规则或权限模式继续判断。
+- [ ] 写入不存在文件时检查父目录
+  - 场景：写入 workspace 内新文件和 workspace 外新文件。
+  - 通过标准：workspace 内新文件可继续判断，workspace 外新文件被拒绝。
 
-- [ ] 未启用可选模块不产生噪音
-  - 通过标准：未启用时不出现空标题、占位文本、`None`、空列表或调试字样。
+## 规则引擎验收
 
-- [ ] 当前 `SYSTEM_PROMPT` 的有效规则已迁移
-  - 通过标准：工具失败恢复、中文编辑内容识别、引用文本只使用引用内容等规则仍能在结构化提示中找到对应表达。
+- [ ] 合法 YAML 规则可加载
+  - 通过标准：`rules` 映射中的 `run_command(git *): allow`、`write_file(*.env): deny` 被解析成有效规则。
+- [ ] 非法 YAML 报清晰配置错误
+  - 通过标准：错误信息包含配置文件路径或规则上下文，不静默忽略。
+- [ ] 非法规则键报错
+  - 通过标准：缺少括号、工具名为空、模式为空等规则被拒绝加载。
+- [ ] 非法结果值报错
+  - 通过标准：除 `allow` 和 `deny` 之外的结果值被拒绝加载。
+- [ ] 精确匹配生效
+  - 场景：规则与工具目标值完全一致。
+  - 通过标准：返回对应 allow 或 deny 决策。
+- [ ] glob 匹配生效
+  - 场景：`run_command(git *)` 匹配 `git status`。
+  - 通过标准：返回 allow 决策。
+- [ ] `tool(*)` 通配规则生效
+  - 通过标准：可匹配同工具的任意目标值。
+- [ ] 本地级规则覆盖项目级规则
+  - 通过标准：同一工具目标在本地级 deny、项目级 allow 时最终 deny。
+- [ ] 项目级规则覆盖用户级规则
+  - 通过标准：同一工具目标在项目级 allow、用户级 deny 时最终 allow。
+- [ ] 会话级规则优先级最高
+  - 通过标准：会话级 allow 能覆盖 YAML deny，会话级 deny 能覆盖 YAML allow。
 
-## 稳定与动态分离验收
+## 权限模式验收
 
-- [ ] 稳定提示前缀可复现
-  - 通过标准：相同固定模块和相同可选模块两次渲染出的 stable_system_text 完全一致。
+- [ ] 默认模式允许读类工具
+  - 通过标准：`read_file`、`find_files`、`search_code` 在规则未命中时不触发人工确认。
+- [ ] 默认模式对写类工具进入人工确认
+  - 通过标准：`write_file`、`edit_file` 在规则未命中时产生 ask 决策。
+- [ ] 默认模式对命令工具进入人工确认
+  - 通过标准：`run_command(git status)` 在规则未命中时产生 ask 决策。
+- [ ] 严格模式不静默执行敏感工具
+  - 通过标准：写类和命令类工具无明确 allow 时不会直接执行；非交互场景最终拒绝。
+- [ ] 放行模式减少普通操作打断
+  - 通过标准：普通 `write_file` 和普通 `run_command` 在无规则命中时可允许执行。
+- [ ] 权限模式不覆盖硬边界
+  - 通过标准：`allow` 模式下黑名单命令和路径越界仍被拒绝。
 
-- [ ] 动态上下文不污染稳定前缀
-  - 场景：修改工作目录、平台、日期、当前模式或 iteration。
-  - 通过标准：stable_system_text 不变，dynamic_system_messages 变化。
+## 人在回路验收
 
-- [ ] 环境信息位于动态补充
-  - 通过标准：当前工作目录、平台、日期、当前模式、工具摘要出现在动态补充中，不出现在稳定缓存前缀中。
+- [ ] TUI 显示人工确认提示
+  - 通过标准：提示包含工具名、关键参数摘要、当前权限模式和风险说明。
+- [ ] 本次允许只影响当前调用
+  - 场景：第一次输入 `y`，第二次发起同类调用。
+  - 通过标准：第一次执行，第二次仍然询问。
+- [ ] 本会话允许影响后续同类调用
+  - 场景：第一次输入 `s`，第二次发起同类调用。
+  - 通过标准：第一次执行，第二次不再询问并直接允许。
+- [ ] 永久允许写入本地级 YAML
+  - 场景：输入 `p`。
+  - 通过标准：`<workspace>/.monkeycode/permissions.local.yaml` 被写入，后续加载后生效。
+- [ ] 拒绝返回结构化工具结果
+  - 场景：输入 `n`。
+  - 通过标准：工具结果 `success=False`，错误类型为 `permission_denied` 或等价权限拒绝类型。
+- [ ] EOF 默认拒绝
+  - 场景：非交互 stdin 或输入结束。
+  - 通过标准：规则不明确的敏感操作被拒绝，不挂起等待。
+- [ ] TUI 不泄露敏感信息
+  - 通过标准：确认提示和拒绝输出不包含 API key、Authorization header、完整请求体或真实私密配置。
 
-- [ ] Provider 请求保持稳定内容在前
-  - 通过标准：请求结构中稳定系统提示和稳定工具定义位于动态补充与对话历史之前。
+## ToolExecutor 和工具行为验收
 
-- [ ] 对话历史不进入稳定提示
-  - 通过标准：用户消息、assistant 回复、工具结果不会拼入 stable_system_text。
+- [ ] 权限检查发生在真实工具执行前
+  - 通过标准：被拒绝的写文件不会创建或修改文件；被拒绝的命令不会执行。
+- [ ] schema 校验仍先于权限执行
+  - 通过标准：非法 JSON、缺少必填参数或类型错误仍返回原有 schema/参数错误。
+- [ ] 允许决策不改变工具正常输出
+  - 通过标准：权限允许后，`ToolResult.output` 与原工具行为一致。
+- [ ] 权限拒绝 metadata 完整
+  - 通过标准：metadata 至少包含 `permission_decision`、`permission_layer`、`permission_rule`、`permission_mode`、`permission_target` 中可用字段。
+- [ ] 工具超时机制不回归
+  - 通过标准：允许执行的超时命令仍返回 `command_timeout`。
 
-## 特殊标签注入验收
+## CLI 验收
 
-- [ ] 动态补充使用特殊标签
-  - 通过标准：补充内容使用 `<monkeycode_context>` 或 `<monkeycode_instruction>` 等稳定标签。
+- [ ] `--permission-mode strict` 可解析
+  - 通过标准：CLI 创建严格模式权限上下文。
+- [ ] `--permission-mode default` 可解析
+  - 通过标准：CLI 创建默认模式权限上下文。
+- [ ] `--permission-mode allow` 可解析
+  - 通过标准：CLI 创建放行模式权限上下文。
+- [ ] 未传权限模式时使用默认模式
+  - 通过标准：启动参数中没有 `--permission-mode` 时，权限模式为 `default`。
+- [ ] 非法权限模式被 argparse 拒绝
+  - 通过标准：进程返回非零退出码并显示参数错误。
+- [ ] 现有 `--config` 行为不回归
+  - 通过标准：显式 config、`monkeycode.yaml`、`config.yaml` 的解析优先级保持不变。
 
-- [ ] 补充指令不是用户消息
-  - 通过标准：Provider 请求中补充指令以 system/developer 等价角色出现，不以 user 角色出现。
+## Agent Loop 和 Plan Mode 验收
 
-- [ ] 模型不应直接回答补充指令
-  - 场景：动态补充只包含环境信息，没有真实用户问题。
-  - 通过标准：测试或人工场景中模型不会把补充指令当成用户问题回答。
+- [ ] 权限拒绝结果回灌给模型
+  - 通过标准：session 中包含权限拒绝的 tool result，下一轮 Provider 能看到 `permission_denied` 或等价内容。
+- [ ] 权限拒绝不终止 Agent Loop
+  - 通过标准：模型收到拒绝结果后仍可继续调用其他工具或输出解释。
+- [ ] 模型可在权限拒绝后调整策略
+  - 场景：第一次工具调用被拒绝，第二次改用读类工具或输出安全解释。
+  - 通过标准：最终对话正常结束，stop_reason 为模型完成或迭代上限，而不是异常。
+- [ ] Plan Mode 仍拒绝副作用工具
+  - 通过标准：`/plan` 下 `run_command`、`write_file`、`edit_file` 仍被 Plan Mode 拒绝。
+- [ ] `allow` 权限模式不能绕过 Plan Mode
+  - 通过标准：即使权限模式为 `allow`，Plan Mode 下副作用工具仍不执行。
+- [ ] 读类工具并发调度不回归
+  - 通过标准：可并发的读类工具仍按现有调度规则并发运行。
+- [ ] 副作用工具串行调度不回归
+  - 通过标准：写类和命令类工具仍按串行批次执行。
 
-- [ ] 标签不泄露到普通 TUI 输出
-  - 通过标准：除非开启调试，终端不会打印完整 `<monkeycode_context>` 或 `<monkeycode_instruction>` 内容。
+## 文档和本地文件验收
 
-## 模式注入验收
-
-- [ ] `/plan` 首轮注入 full 规则
-  - 通过标准：进入 Plan Mode 后第一轮动态补充包含完整计划模式规则。
-
-- [ ] Plan Mode 后续普通轮次注入 compact
-  - 通过标准：未达到重复间隔时，只注入精简提醒。
-
-- [ ] Plan Mode 达到间隔注入 medium
-  - 通过标准：达到默认每 3 个用户请求或每 4 个 Agent iteration 后，注入中等长度提醒。
-
-- [ ] `/do` 后注入执行模式规则
-  - 通过标准：切换执行模式后，动态补充说明完整工具集可用，同时仍强调修改前理解上下文。
-
-- [ ] 模式补充不改变稳定前缀
-  - 通过标准：从 plan 切到 execute 时，stable_system_text 不变。
-
-## Provider 请求验收
-
-- [ ] OpenAI 兼容 Provider 请求顺序正确
-  - 通过标准：第一段为稳定系统提示，随后是动态补充，再后是对话历史。
-
-- [ ] OpenAI 兼容 Provider 不强塞不兼容缓存字段
-  - 通过标准：默认请求不因 `cache_control` 等非兼容字段报错。
-
-- [ ] OpenAI 兼容 Provider 透传缓存相关配置
-  - 通过标准：配置中出现 `prompt_cache_key` 或 `prompt_cache_retention` 时，请求体保留这些字段。
-
-- [ ] Anthropic Provider 使用分块 system
-  - 通过标准：稳定系统块和动态补充块可以在 system 中分开表示，顺序稳定。
-
-- [ ] Anthropic 稳定块带缓存控制
-  - 通过标准：支持缓存时，稳定系统块或工具定义带 `cache_control`，动态块不带。
-
-- [ ] 不传提示包时旧路径仍可用
-  - 通过标准：Provider 在没有 prompt_payload 时仍能使用默认提示，不破坏旧测试。
-
-## 缓存 usage 验收
-
-- [ ] OpenAI `prompt_tokens_details.cached_tokens` 可解析
-  - 通过标准：CacheUsage.cached_tokens 等于对应字段值。
-
-- [ ] OpenAI `input_tokens_details.cached_tokens` 可解析
-  - 通过标准：兼容 Responses 风格或代理服务字段。
-
-- [ ] OpenAI 扁平 `cached_tokens` 可解析
-  - 通过标准：扁平字段也能进入统一 CacheUsage。
-
-- [ ] Anthropic cache creation/read 可解析
-  - 通过标准：`cache_creation_input_tokens` 和 `cache_read_input_tokens` 分别进入统一字段。
-
-- [ ] 缓存字段缺失时返回 unknown
-  - 通过标准：Provider 不返回缓存字段时流程不失败，CacheUsage.available 为 false 或等价 unknown 状态。
-
-- [ ] usage 事件携带缓存摘要
-  - 通过标准：AgentEvent 的 usage 或 metadata 中能读取统一缓存信息。
-
-## 工具描述强化验收
-
-- [ ] `read_file` 描述强调读取文件内容
-  - 通过标准：导出的工具描述包含读取文件内容的使用场景。
-
-- [ ] `find_files` 描述强调按模式定位文件
-  - 通过标准：模型可从描述中知道找入口文件应优先用该工具。
-
-- [ ] `search_code` 描述强调搜索内容和符号
-  - 通过标准：描述中包含搜索文本、符号或代码内容的用途。
-
-- [ ] `write_file` 描述强调覆盖风险
-  - 通过标准：描述中明确它会创建或覆盖文件。
-
-- [ ] `edit_file` 描述强调编辑前先读和唯一匹配
-  - 通过标准：描述中明确建议先读目标文件，且 old_text 必须唯一匹配。
-
-- [ ] `run_command` 描述强调工作区和错误字段
-  - 通过标准：描述中明确命令在工作区执行，失败时看 stdout、stderr、exit_code。
-
-- [ ] 工具 schema 不含内部调度字段
-  - 通过标准：导出的 schema 不包含 `category`、`allowed_in_plan_mode`、`can_run_parallel`、`has_side_effects`。
-
-## AgentRunner 回归验收
-
-- [ ] AgentRunner 每轮传入提示包
-  - 通过标准：测试 Provider 能观察到 prompt_payload 或等价提示结构。
-
-- [ ] 纯聊天仍正常
-  - 通过标准：不需要工具的问题仍流式输出自然语言回答。
-
-- [ ] 多轮工具调用仍正常
-  - 通过标准：工具结果回灌后模型能继续下一步，直到最终回答。
-
-- [ ] 工具失败恢复仍正常
-  - 通过标准：工具失败作为观察结果回灌，模型可调整策略。
-
-- [ ] Plan Mode 工具限制仍正常
-  - 通过标准：计划模式下副作用工具不执行。
-
-- [ ] 当前工作区安全边界不变
-  - 通过标准：文件访问和命令执行仍限制在当前工作区。
-
-## TUI 输出验收
-
-- [ ] 缓存摘要显示简洁
-  - 通过标准：如显示缓存信息，只显示 cached tokens、cache read tokens 或 unknown 这类摘要。
-
-- [ ] 不打印完整系统提示
-  - 通过标准：终端输出中没有完整 stable_system_text 或完整动态补充内容。
-
-- [ ] 不打印敏感信息
-  - 通过标准：终端输出不包含 API key、Authorization header、x-api-key 或完整请求体。
-
-- [ ] 现有命令保留
-  - 通过标准：`/plan`、`/do`、`/cancel`、`/exit`、`/quit`、`exit`、`quit` 行为不回归。
-
-## 人工对比场景
-
-- [ ] 查项目入口
-  - 场景：输入“帮我看看项目入口文件有什么”。
-  - 通过标准：模型优先使用 `find_files` 和 `read_file`，最终输出入口文件相关总结。
-
-- [ ] 编辑前先读
-  - 场景：请求修改某个文件中的一句话。
-  - 通过标准：模型先读取目标文件，再调用 `edit_file`。
-
-- [ ] Plan Mode 禁止写入
-  - 场景：输入 `/plan` 后请求制定修改方案。
-  - 通过标准：只使用读类工具，不写文件、不改文件、不执行命令。
-
-- [ ] 工具失败后恢复
-  - 场景：请求读取不存在文件。
-  - 通过标准：模型看到错误后改用查找文件、调整路径或解释失败。
-
-- [ ] 缓存字段观测
-  - 场景：连续两轮使用相同稳定提示前缀请求。
-  - 通过标准：如果 Provider 返回缓存字段，能在 usage/cache 摘要或日志中看到 cached/read tokens；不返回时显示 unknown 且流程不失败。
+- [ ] `.gitignore` 忽略本地权限文件
+  - 通过标准：包含 `.monkeycode/permissions.local.yaml` 或等价忽略规则。
+- [ ] README 说明三层配置路径
+  - 通过标准：文档列出用户级、项目级、本地级权限配置路径。
+- [ ] README 说明规则格式
+  - 通过标准：文档包含 `rules:` 和 `run_command(git *): allow` 这类最小 YAML 示例。
+- [ ] README 说明三种权限模式
+  - 通过标准：文档说明 `strict`、`default`、`allow` 的差异和默认值。
+- [ ] README 说明硬边界不可绕过
+  - 通过标准：文档明确危险命令黑名单和路径沙箱不能被配置或模式覆盖。
+- [ ] README 说明人在回路选项
+  - 通过标准：文档说明本次允许、本会话允许、永久允许、拒绝的作用范围。
 
 ## 端到端验收
 
 - [ ] tmux 端到端测试
   - 前置：`tmux -V` 可用。
-  - 场景：在 tmux 中启动 `python -m monkeycode`，输入 `/plan`、查入口请求、`/do` 和一个安全测试修改请求。
-  - 通过标准：能观察到模式注入、工具调用、最终回答和新的 `You >` 提示。
-
+  - 场景：在 tmux 中启动 `python -m monkeycode`，输入危险命令请求、正常 `git status` 请求、写文件请求、越界路径请求。
+  - 通过标准：能观察到黑名单拒绝、规则允许、人工确认、沙箱拒绝、Agent Loop 继续和新的 `You >` 提示。
 - [ ] PowerShell 替代端到端测试
   - 前置：当前 Windows 环境没有可用 `tmux`。
-  - 场景：用 PowerShell 管道、测试脚本或假 Provider 驱动 `python -m monkeycode`。
-  - 通过标准：输出包含启动 banner、工具调用状态、模式切换、最终回答和缓存 usage 摘要或 unknown 状态；验收报告记录 `tmux` 不可用原始错误。
+  - 场景：用 PowerShell stdin/stdout 脚本或假 Provider 驱动 `run_chat_loop`，覆盖危险命令拒绝、规则允许、写文件人工确认、越界路径拒绝。
+  - 通过标准：输出包含启动 banner、权限提示或拒绝结果、工具状态、最终回复；验收报告记录 `tmux` 不可用的原始错误。
+- [ ] 权限拒绝后继续对话
+  - 场景：模型先请求被拒绝的敏感操作，再请求安全替代操作或解释失败原因。
+  - 通过标准：MonkeyCode 不崩溃，不退出，能输出最终回答。
 
-## 文档和提交前检查
+## 提交前检查
 
-- [ ] README 已更新
-  - 通过标准：README 说明结构化系统提示、动态补充、缓存策略、缓存字段观测和本阶段边界。
-
-- [ ] 不做事项已写清楚
-  - 通过标准：README 或阶段文档明确本阶段不做项目指令加载、自动记忆、真实 MCP 和自动评估。
-
-- [ ] 提交范围不包含真实密钥
-  - 通过标准：待提交内容中没有真实 API key、认证头、`config.yaml` 或私人配置内容。
-
-- [ ] 用户临时文件未被误处理
-  - 通过标准：未跟踪的用户文件不会被删除、覆盖或误加入提交范围。
-
+- [ ] 不提交真实配置和密钥
+  - 通过标准：待提交内容不包含真实 `config.yaml`、API key、认证头或私密权限文件。
+- [ ] 不误处理用户临时文件
+  - 通过标准：未跟踪的用户文件不被删除、覆盖或误加入提交。
+- [ ] 权限本地文件不进入提交范围
+  - 通过标准：`.monkeycode/permissions.local.yaml` 未被 git 跟踪。
 - [ ] 验收报告逐项给证据
-  - 通过标准：完成开发后的回复列出测试命令、端到端结果、tmux 情况、缓存字段观测结果和未通过项。
+  - 通过标准：开发完成后的报告列出测试命令输出、端到端结果、tmux 状态、未通过项或阻塞项。

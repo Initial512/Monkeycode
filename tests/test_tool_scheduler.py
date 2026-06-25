@@ -5,6 +5,7 @@ from pathlib import Path
 
 from monkeycode.events import AgentConfig, AgentMode, CancellationToken
 from monkeycode.messages import ToolCall
+from monkeycode.permissions import PermissionMode
 from monkeycode.tool_scheduler import ToolScheduler
 from monkeycode.tools.base import ToolContext, ToolPolicy, ToolResult
 from monkeycode.tools.executor import ToolExecutor
@@ -42,7 +43,7 @@ def make_executor(tmp_path: Path, log: list[str]) -> ToolExecutor:
     registry.register(RecordingTool("read_a", log, read_policy, delay=0.05))
     registry.register(RecordingTool("read_b", log, read_policy, delay=0.05))
     registry.register(RecordingTool("write_a", log, write_policy))
-    return ToolExecutor(registry, workspace_root=tmp_path)
+    return ToolExecutor(registry, workspace_root=tmp_path, permission_mode=PermissionMode.ALLOW)
 
 
 def call(name: str, index: int) -> ToolCall:
@@ -135,4 +136,3 @@ def test_scheduler_does_not_start_when_cancelled(tmp_path: Path) -> None:
     assert events[0].type == "cancelled"
     assert scheduler.results == []
     assert log == []
-

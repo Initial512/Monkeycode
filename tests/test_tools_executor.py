@@ -4,6 +4,7 @@ from pathlib import Path
 import time
 
 from monkeycode.messages import ToolCall
+from monkeycode.permissions import PermissionMode
 from monkeycode.tools.base import ToolContext, ToolResult
 from monkeycode.tools.commands import RunCommandTool
 from monkeycode.tools.executor import ToolExecutor
@@ -41,7 +42,7 @@ class SlowTool(EchoTool):
 def executor(tmp_path: Path) -> ToolExecutor:
     registry = ToolRegistry()
     registry.register(EchoTool())
-    return ToolExecutor(registry, workspace_root=tmp_path)
+    return ToolExecutor(registry, workspace_root=tmp_path, permission_mode=PermissionMode.ALLOW)
 
 
 def call(name: str, arguments_json: str) -> ToolCall:
@@ -80,7 +81,7 @@ def test_executor_returns_structured_errors(tmp_path: Path) -> None:
 def test_executor_wraps_tool_exception(tmp_path: Path) -> None:
     registry = ToolRegistry()
     registry.register(BoomTool())
-    tool_executor = ToolExecutor(registry, workspace_root=tmp_path)
+    tool_executor = ToolExecutor(registry, workspace_root=tmp_path, permission_mode=PermissionMode.ALLOW)
 
     result = tool_executor.execute(call("boom", '{"text":"hi"}'))
 
@@ -91,7 +92,12 @@ def test_executor_wraps_tool_exception(tmp_path: Path) -> None:
 def test_executor_applies_generic_tool_timeout(tmp_path: Path) -> None:
     registry = ToolRegistry()
     registry.register(SlowTool())
-    tool_executor = ToolExecutor(registry, workspace_root=tmp_path, default_timeout_seconds=0.01)
+    tool_executor = ToolExecutor(
+        registry,
+        workspace_root=tmp_path,
+        default_timeout_seconds=0.01,
+        permission_mode=PermissionMode.ALLOW,
+    )
 
     result = tool_executor.execute(call("slow", '{"text":"hi"}'))
 
@@ -102,7 +108,12 @@ def test_executor_applies_generic_tool_timeout(tmp_path: Path) -> None:
 def test_run_command_captures_success_failure_and_timeout(tmp_path: Path) -> None:
     registry = ToolRegistry()
     registry.register(RunCommandTool())
-    tool_executor = ToolExecutor(registry, workspace_root=tmp_path, default_timeout_seconds=2)
+    tool_executor = ToolExecutor(
+        registry,
+        workspace_root=tmp_path,
+        default_timeout_seconds=2,
+        permission_mode=PermissionMode.ALLOW,
+    )
 
     success = tool_executor.execute(call("run_command", '{"command":"python -c \\"print(123)\\""}'))
     failure = tool_executor.execute(call("run_command", '{"command":"python -c \\"import sys; sys.exit(3)\\""}'))

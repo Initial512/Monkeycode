@@ -1,268 +1,281 @@
-# MonkeyCode 结构化系统提示与缓存阶段任务拆解
+# MonkeyCode 五层权限系统任务拆解
 
 ## 文件范围
 
 本阶段预计新增或修改以下文件：
 
-- `monkeycode/prompts.py`
-- `monkeycode/prompting.py`
-- `monkeycode/cache_usage.py`
-- `monkeycode/agent.py`
-- `monkeycode/events.py`
-- `monkeycode/messages.py`
-- `monkeycode/providers/base.py`
-- `monkeycode/providers/openai.py`
-- `monkeycode/providers/anthropic.py`
+- `monkeycode/permissions.py`
 - `monkeycode/tools/base.py`
-- `monkeycode/tools/registry.py`
+- `monkeycode/tools/executor.py`
+- `monkeycode/tools/workspace.py`
+- `monkeycode/tools/__init__.py`
+- `monkeycode/cli.py`
 - `monkeycode/tui.py`
-- `tests/test_prompt_builder.py`
-- `tests/test_prompt_injection.py`
-- `tests/test_cache_usage.py`
-- `tests/test_openai_provider.py`
-- `tests/test_anthropic_provider.py`
-- `tests/test_agent_runner.py`
-- `tests/test_tui.py`
+- `monkeycode/events.py`
+- `monkeycode/tool_scheduler.py`
+- `.gitignore`
 - `README.md`
+- `tests/test_permissions.py`
+- `tests/test_permission_rules.py`
+- `tests/test_permission_integration.py`
+- `tests/test_tools_files.py`
+- `tests/test_tools_executor.py`
+- `tests/test_tool_integration.py`
+- `tests/test_tui.py`
+- `tests/test_cli.py`
+- `tests/test_plan_mode.py`
 
-如实现时发现现有模块更适合承载某个职责，可以在不扩大功能范围的前提下调整文件名，但必须保持 `spec.md` 和 `plan.md` 的行为边界不变。
+如果实现时发现现有文件更适合承载某个职责，可以在不扩大 `spec.md` 和 `plan.md` 范围的前提下调整，但必须保持权限系统行为不变。
 
-## 任务 1：建立系统提示模块数据结构
+## 任务 1：建立权限核心类型和默认策略
 
 步骤：
 
-1. 新增提示模块结构，包含模块名、优先级、内容、是否稳定、是否可缓存、是否启用。
-2. 定义七个固定模块：身份、系统约束、任务模式、动作执行、工具使用、语气风格、文本输出。
-3. 定义三个可选模块入口：自定义指令、已激活 Skill、长期记忆。
-4. 将当前 `SYSTEM_PROMPT` 的有效内容拆入对应模块。
-5. 保证模块之间使用空行分隔，固定模块顺序稳定。
+1. 新增权限模块，定义权限模式、权限动作、权限层级、人工确认结果等枚举或等价常量。
+2. 定义权限请求结构，包含工具名、已解析参数、工具策略、workspace、匹配目标和风险摘要。
+3. 定义权限决策结构，包含动作、原因、层级、命中规则、权限模式和 metadata。
+4. 定义默认拒绝的确认器，用于非交互和测试场景。
+5. 定义把权限拒绝转换成 `ToolResult` 的公共方法，统一写入权限 metadata。
 
 验证方式：
 
-- 新增测试断言固定模块顺序为：identity、system_constraints、task_modes、action_execution、tool_usage、tone_style、text_output。
-- 新增测试断言未启用的可选模块不会渲染空标题或占位噪音。
-- 运行 `python -m pytest tests/test_prompt_builder.py`。
+- 新增测试断言默认权限模式为 `default`。
+- 新增测试断言权限拒绝结果包含 `success=False`、权限错误类型和权限 metadata。
+- 运行 `python -m pytest tests/test_permissions.py`。
 
 依赖关系：无。
 
-## 任务 2：实现 PromptBuilder 和 PromptContext
+## 任务 2：实现危险命令黑名单
 
 步骤：
 
-1. 新增 `PromptContext`，表达工作目录、平台、当前日期、当前模式、用户轮次、Agent iteration、可用工具摘要和会话状态。
-2. 新增 `PromptBuilder`，根据固定模块、可选模块和 PromptContext 生成提示结果。
-3. 输出结果中明确区分稳定系统提示和动态补充消息。
-4. 保证相同稳定输入下生成完全一致的稳定前缀。
-5. 保证工作目录、日期、平台、当前模式等动态变化不会改变稳定前缀。
+1. 在权限模块中新增危险命令匹配器。
+2. 匹配前对命令做大小写归一化和空白归一化。
+3. 增加 POSIX 高危模式，例如递归删除根目录或系统目录。
+4. 增加 Windows / PowerShell 高危模式，例如强制递归删除系统目录、用户主目录、格式化或删除卷。
+5. 命中黑名单时返回硬拒绝决策，层级标记为 `blacklist`。
+6. 确保黑名单拒绝不进入规则匹配、权限模式和人工确认。
 
 验证方式：
 
-- 测试相同稳定模块两次渲染得到相同稳定文本。
-- 测试动态上下文变化只影响动态补充，不影响稳定前缀。
-- 测试模块之间空行分隔。
-- 运行 `python -m pytest tests/test_prompt_builder.py`。
+- 测试 `rm -rf /`、`rm -rf C:\`、PowerShell `Remove-Item -Recurse -Force C:\Windows`、`format C:` 等命令被拒绝。
+- 测试即使存在 allow 规则或 `allow` 权限模式，黑名单命令仍被拒绝。
+- 测试普通命令不会被黑名单误拒绝。
+- 运行 `python -m pytest tests/test_permissions.py`。
 
 依赖关系：依赖任务 1。
 
-## 任务 3：实现运行时补充指令注入
+## 任务 3：实现规则解析、匹配和分层加载
 
 步骤：
 
-1. 新增带特殊标签的动态补充指令格式。
-2. 标签使用稳定、明显、不易和用户输入冲突的形式，例如 `<monkeycode_context>` 和 `<monkeycode_instruction>`。
-3. 环境信息通过补充指令注入，包括工作目录、平台、日期、当前模式和工具摘要。
-4. 补充指令必须作为系统级上下文进入 Provider 请求，不能作为用户消息。
-5. 补充指令不得进入稳定缓存前缀。
+1. 实现 `tool(pattern)` 规则键解析。
+2. 校验规则结果只能是 `allow` 或 `deny`。
+3. 支持精确匹配和 glob 匹配。
+4. 实现工具调用目标值归一化：命令工具使用 `command`，文件工具使用 `path`，搜索工具使用 `pattern` 或 `query`。
+5. 实现用户级、项目级、本地级 YAML 读取，缺失文件视为无规则。
+6. 实现本地级 > 项目级 > 用户级的查找优先级。
+7. 实现会话级临时规则集合，并保证优先级高于所有 YAML 规则。
+8. 对 YAML 语法错误、规则格式错误、非法结果值返回清晰配置错误。
 
 验证方式：
 
-- 测试动态补充中包含特殊标签。
-- 测试补充指令不出现在用户消息位置。
-- 测试动态补充变化不改变稳定前缀。
-- 运行 `python -m pytest tests/test_prompt_injection.py`。
+- 测试合法 YAML 能加载为规则。
+- 测试非法 YAML、非法规则键和非法结果值报错。
+- 测试精确匹配、glob 匹配和 `tool(*)` 匹配。
+- 测试本地级覆盖项目级、项目级覆盖用户级、会话级覆盖全部。
+- 运行 `python -m pytest tests/test_permission_rules.py`。
 
-依赖关系：依赖任务 2。
+依赖关系：依赖任务 1。
 
-## 任务 4：实现模式注入频率策略
+## 任务 4：实现路径沙箱前置检查
 
 步骤：
 
-1. 新增模式注入状态，记录当前模式、进入模式的用户轮次、最近完整注入轮次和最近中等注入轮次。
-2. 实现 full、medium、compact 三种注入等级。
-3. `/plan` 后首轮注入完整计划模式规则。
-4. 默认每 3 个用户请求或每 4 个 Agent iteration 注入中等提醒。
-5. 其余轮次只注入精简提醒。
-6. `/do` 后注入执行模式规则，恢复完整工具集说明。
+1. 扩展或复用 `WorkspaceGuard`，确保所有路径检查先解析真实路径再做 workspace 前缀判断。
+2. 在权限层识别文件类工具的 `path` 参数。
+3. 对读文件、写文件、编辑文件中的路径做执行前检查。
+4. 对不存在但即将写入的文件，检查其父目录真实路径位于 workspace 内。
+5. 对搜索类工具保留当前 workspace 遍历限制，并为未来可选路径参数预留统一入口。
+6. 路径越界时返回硬拒绝决策，层级标记为 `sandbox`。
 
 验证方式：
 
-- 测试进入 Plan Mode 首轮为 full。
-- 测试普通后续轮次为 compact。
-- 测试达到间隔后为 medium。
-- 测试 `/do` 后执行模式补充生效。
-- 运行 `python -m pytest tests/test_prompt_injection.py tests/test_agent_runner.py`。
+- 测试 `../secret.txt` 被拒绝。
+- 测试绝对路径指向 workspace 外被拒绝。
+- 测试 symlink 指向 workspace 外时读写和编辑都被拒绝。
+- 测试写入 workspace 内不存在文件仍可通过路径检查。
+- 运行 `python -m pytest tests/test_permissions.py tests/test_tools_files.py`。
 
-依赖关系：依赖任务 3。
+依赖关系：依赖任务 1。
 
-## 任务 5：设计 ProviderPromptPayload 并接入 Provider
+## 任务 5：实现权限模式策略
 
 步骤：
 
-1. 新增 Provider 可消费的提示包结构，包含稳定系统提示、动态系统补充、缓存标记信息和诊断信息。
-2. 修改 Provider 接口，使其可接收提示包，同时保持旧调用兼容。
-3. OpenAI 兼容 Provider 将稳定系统提示放在请求前部，动态补充放在稳定提示之后、对话历史之前。
-4. Anthropic Provider 将系统提示从单字符串演进为可分块结构，支持稳定块和动态块分离。
-5. Provider 不再直接依赖固定 `SYSTEM_PROMPT` 常量作为唯一系统提示来源。
+1. 实现 `strict`、`default`、`allow` 三种模式的未命中规则处理。
+2. 使用现有 `ToolPolicy.category` 区分 read、write、command 和其他副作用工具。
+3. `default` 模式下读类工具 allow，写类和命令类工具 ask。
+4. `strict` 模式下读类工具 allow，写类和命令类工具 ask；非交互确认时最终 deny。
+5. `allow` 模式下除黑名单和沙箱外 allow。
+6. 确保权限模式不会覆盖黑名单和路径沙箱。
 
 验证方式：
 
-- 更新 OpenAI Provider 测试，断言请求中稳定系统提示在动态补充之前。
-- 更新 Anthropic Provider 测试，断言 system 块顺序正确。
-- 测试不传提示包时旧路径仍可工作。
-- 运行 `python -m pytest tests/test_openai_provider.py tests/test_anthropic_provider.py`。
+- 测试三种模式对读、写、命令工具的默认决策。
+- 测试 `allow` 模式不能放行黑名单命令。
+- 测试 `allow` 模式不能放行 workspace 外路径。
+- 运行 `python -m pytest tests/test_permissions.py`。
 
-依赖关系：依赖任务 2 和任务 3。
+依赖关系：依赖任务 1、任务 2、任务 4。
 
-## 任务 6：实现缓存控制策略
+## 任务 6：实现 PermissionManager 决策流程
 
 步骤：
 
-1. 为提示渲染结果标记哪些块是稳定且可缓存的。
-2. Anthropic Provider 在支持时给稳定系统块或工具定义添加 `cache_control`。
-3. OpenAI 兼容 Provider 默认采用稳定前缀策略，不强制加入不兼容字段。
-4. 如果配置中透传了 `prompt_cache_key` 或 `prompt_cache_retention`，OpenAI 兼容 Provider 保持透传能力。
-5. Provider 不支持显式缓存时不报错，保持稳定前缀顺序。
+1. 实现统一权限决策流程：黑名单、沙箱、会话规则、YAML 规则、权限模式、人工确认。
+2. 将 allow 决策转换为继续执行。
+3. 将 deny 决策转换为结构化 `ToolResult`。
+4. 将 ask 决策交给确认器处理。
+5. 处理本次允许：只允许当前调用。
+6. 处理本会话允许：新增会话规则并允许当前调用。
+7. 处理永久允许：写入本地级 YAML 并允许当前调用。
+8. 处理拒绝或 EOF：返回权限拒绝工具结果。
 
 验证方式：
 
-- 测试 Anthropic 请求中稳定块带缓存控制，动态块不带缓存控制。
-- 测试 OpenAI 兼容请求不因缓存字段缺失失败。
-- 测试稳定内容在动态内容之前。
-- 运行 `python -m pytest tests/test_openai_provider.py tests/test_anthropic_provider.py`。
+- 测试五层判断顺序。
+- 测试本次允许不产生规则。
+- 测试本会话允许产生内存规则并影响下一次同类调用。
+- 测试永久允许写入本地级 YAML。
+- 测试人工拒绝返回 `permission_denied`。
+- 运行 `python -m pytest tests/test_permissions.py tests/test_permission_rules.py`。
 
-依赖关系：依赖任务 5。
+依赖关系：依赖任务 2、任务 3、任务 4、任务 5。
 
-## 任务 7：实现缓存 usage 解析
+## 任务 7：接入 ToolExecutor 和默认工具创建流程
 
 步骤：
 
-1. 新增 `CacheUsage` 统一结构。
-2. 新增缓存字段解析器。
-3. OpenAI 兼容解析 `prompt_tokens_details.cached_tokens`、`input_tokens_details.cached_tokens` 和扁平 `cached_tokens`。
-4. Anthropic 解析 `cache_creation_input_tokens` 和 `cache_read_input_tokens`。
-5. 字段缺失时返回 unknown，不影响 Agent Loop。
-6. 将解析结果挂到 usage 事件或 usage 元数据中。
+1. 扩展 `ToolContext` 或 `ToolExecutor` 构造参数，携带权限管理器或权限上下文。
+2. 在 `ToolExecutor.execute()` 中，schema 校验通过后、工具执行前调用权限管理器。
+3. 权限允许时执行现有工具逻辑。
+4. 权限拒绝时直接返回结构化 `ToolResult`，不调用真实工具。
+5. 更新 `create_default_executor()`，支持传入权限模式、确认器和规则配置路径。
+6. 保持未传权限参数时默认可用，并使用 `default` 权限模式。
 
 验证方式：
 
-- 测试 OpenAI 三种 cached token 路径。
-- 测试 Anthropic cache creation/read 字段。
-- 测试字段缺失返回 unknown。
-- 测试 AgentRunner 收到无缓存字段 usage 时不失败。
-- 运行 `python -m pytest tests/test_cache_usage.py tests/test_agent_runner.py`。
+- 测试被拒绝的工具不会真实执行。
+- 测试 `run_command(git status)` 在 allow 规则下能执行。
+- 测试 `write_file(.env)` 被 deny 规则拒绝且文件未创建。
+- 测试现有工具 executor 基础测试仍通过。
+- 运行 `python -m pytest tests/test_tools_executor.py tests/test_permission_integration.py`。
 
-依赖关系：依赖任务 5。
+依赖关系：依赖任务 6。
 
-## 任务 8：强化工具描述
+## 任务 8：接入 CLI 权限模式和配置加载错误
 
 步骤：
 
-1. 在工具定义导出给 Provider 前增加描述增强逻辑。
-2. `read_file` 描述强调用于读取文件内容。
-3. `find_files` 描述强调用于按模式定位文件。
-4. `search_code` 描述强调用于搜索内容和符号。
-5. `write_file` 描述强调会创建或覆盖文件。
-6. `edit_file` 描述强调编辑前应先读文件，并且必须唯一原文匹配。
-7. `run_command` 描述强调命令在工作区执行，失败时根据 stdout、stderr、exit_code 调整。
-8. 保持工具 schema 不混入内部调度字段。
+1. 为 CLI 增加 `--permission-mode strict|default|allow` 参数。
+2. CLI 创建工具执行器时传入用户选择的权限模式。
+3. CLI 让权限规则加载器使用当前工作目录作为 workspace。
+4. 配置解析失败时打印清晰错误并返回非零退出码。
+5. 保持现有 `--config` 行为不变。
 
 验证方式：
 
-- 测试导出的工具描述包含关键规则。
-- 测试工具 schema 仍符合 Provider 预期。
-- 运行 `python -m pytest tests/test_tools_executor.py tests/test_openai_provider.py tests/test_anthropic_provider.py`。
+- 测试 CLI parser 接受三种权限模式。
+- 测试未传权限模式时默认值为 `default`。
+- 测试非法权限模式由 argparse 拒绝。
+- 测试权限规则配置错误会产生配置错误路径。
+- 运行 `python -m pytest tests/test_cli.py tests/test_permission_rules.py`。
 
-依赖关系：依赖现有工具注册中心，和任务 5 可并行。
+依赖关系：依赖任务 7。
 
-## 任务 9：AgentRunner 接入 PromptBuilder
+## 任务 9：接入 TUI 人在回路确认
 
 步骤：
 
-1. AgentRunner 每轮调用 Provider 前构造 PromptContext。
-2. AgentRunner 将当前模式、用户轮次、Agent iteration、工作目录和工具摘要传给 PromptBuilder。
-3. AgentRunner 把 PromptRenderResult 传给 Provider。
-4. AgentRunner 继续保留现有 Agent Loop、工具执行、Plan Mode 和错误恢复行为。
-5. usage 事件中带上缓存解析结果。
+1. 实现 TUI 确认器，从 `stdin` 读取确认选择并向 `stdout` 输出提示。
+2. 提示展示工具名、关键参数摘要、当前权限模式和风险说明。
+3. 支持 `y` 本次允许、`s` 本会话允许、`p` 永久允许、`n` 拒绝。
+4. EOF、空输入或无法读取时默认拒绝。
+5. 将 TUI 确认器传入默认工具执行器。
+6. 权限拒绝时复用现有工具结果展示，不泄露 API key 或敏感配置。
 
 验证方式：
 
-- 测试 AgentRunner 会向 Provider 传入提示包。
-- 测试 Plan Mode 下提示包包含模式补充。
-- 测试多轮工具调用仍正常继续。
-- 测试工具失败恢复仍正常。
-- 运行 `python -m pytest tests/test_agent_runner.py tests/test_prompt_injection.py`。
+- 测试用户输入 `y` 时当前调用执行，下一次仍会询问。
+- 测试用户输入 `s` 时当前会话同类调用不再询问。
+- 测试用户输入 `p` 时本地级 YAML 被写入。
+- 测试用户输入 `n` 或 EOF 时工具拒绝。
+- 测试 TUI 输出不包含 API key。
+- 运行 `python -m pytest tests/test_tui.py tests/test_permission_integration.py`。
 
-依赖关系：依赖任务 2、任务 4、任务 5、任务 7。
+依赖关系：依赖任务 7。
 
-## 任务 10：TUI 接入缓存摘要与保持输出安全
+## 任务 10：保持 Plan Mode 和 Agent Loop 恢复行为
 
 步骤：
 
-1. TUI 继续只消费 AgentEvent，不直接拼装提示。
-2. TUI 可显示简洁缓存摘要，例如 cached tokens 或 cache read tokens。
-3. TUI 不打印完整系统提示、完整请求体、API key 或认证头。
-4. 错误输出保持简洁，不泄露敏感配置。
-5. 保留当前启动 banner、`/plan`、`/do`、`/cancel`、退出命令行为。
+1. 确认 `ToolScheduler` 的 Plan Mode 拒绝仍发生在权限系统之前。
+2. 测试 `allow` 权限模式不能绕过 Plan Mode。
+3. 确保权限拒绝结果会被写回 session 作为 tool result。
+4. 增加模型收到权限拒绝后第二轮改用其他工具或输出说明的集成测试。
+5. 确保并发读工具仍可并发，副作用工具仍串行。
 
 验证方式：
 
-- 测试 usage/cache 事件显示简洁摘要。
-- 测试输出不包含 API key。
-- 测试 TUI 不打印完整系统提示。
-- 运行 `python -m pytest tests/test_tui.py`。
+- 测试 Plan Mode 中 `run_command` 和 `write_file` 仍被拒绝。
+- 测试权限拒绝后 provider 第二轮能看到 `permission_denied` 内容。
+- 测试 Agent Loop 不因权限拒绝停止或抛异常。
+- 运行 `python -m pytest tests/test_plan_mode.py tests/test_agent_runner.py tests/test_tool_integration.py`。
 
-依赖关系：依赖任务 7 和任务 9。
+依赖关系：依赖任务 7。
 
-## 任务 11：更新文档和人工对比场景
+## 任务 11：更新文档和本地权限文件忽略规则
 
 步骤：
 
-1. 更新 README，说明结构化系统提示、动态补充、缓存策略和模式注入。
-2. 在文档中说明 OpenAI 和 Anthropic 缓存字段的观测方式。
-3. 准备人工对比场景：查入口、编辑前先读、Plan Mode 禁止写入、工具失败恢复、缓存字段观测。
-4. 记录本阶段不做项目指令文件加载、自动记忆、真实 MCP 和自动评估。
+1. 更新 `.gitignore`，忽略 `.monkeycode/permissions.local.yaml`。
+2. 更新 README，说明权限模式、三层配置路径、规则格式和人在回路选择。
+3. 在 README 中说明危险命令黑名单和路径沙箱不可被配置绕过。
+4. 在 README 中给出最小 YAML 示例。
+5. 说明非交互场景下规则不明确的敏感操作默认拒绝。
 
 验证方式：
 
-- 人工检查 README 与实现一致。
-- 对照人工场景能复现实验步骤。
-- 运行 `python -m pytest`。
+- 检查 README 示例与实现规则格式一致。
+- 检查 `.gitignore` 包含本地权限文件。
+- 运行 `python -m pytest`，确认文档改动未影响测试。
 
-依赖关系：依赖任务 1 至任务 10。
+依赖关系：依赖任务 8、任务 9。
 
-## 任务 12：回归测试和端到端验收
+## 任务 12：完整回归测试和端到端验收
 
 步骤：
 
 1. 运行完整测试套件。
 2. 检查 `tmux -V` 是否可用。
-3. 如果 tmux 可用，按 AGENTS.md 启动 MonkeyCode 做真实端到端测试。
-4. 如果 tmux 不可用，记录原始错误，并使用 PowerShell 替代端到端测试。
-5. 检查 `git status --short`，确认没有误加入真实配置、API key、临时输出文件或用户无关文件。
+3. 如果 tmux 可用，按 `AGENTS.md` 在 tmux 中启动 MonkeyCode 做端到端测试。
+4. 如果 tmux 不可用，记录原始错误，并使用 PowerShell stdin/stdout 替代端到端测试。
+5. 端到端覆盖危险命令拒绝、正常命令规则允许、写文件人工确认、越界路径拒绝、权限拒绝后 Agent Loop 继续。
+6. 检查 `git status --short`，确认未误加入真实配置、API key 或无关临时文件。
 
 验证方式：
 
 - `python -m pytest` 通过。
 - `tmux -V` 结果被记录。
-- tmux 或 PowerShell 端到端验证包含工具调用、模式注入和缓存 usage 观测。
-- `git status --short` 确认提交范围安全。
+- tmux 或 PowerShell 端到端验证有可复现步骤和观察结果。
+- `git status --short` 只包含预期修改。
 
 依赖关系：依赖任务 1 至任务 11。
 
 ## 建议提交点
 
-1. 提交点一：PromptModule、PromptBuilder、PromptContext 和动态注入。
-2. 提交点二：ProviderPromptPayload、Provider 请求适配和缓存控制。
-3. 提交点三：CacheUsageParser、usage 事件和 TUI 摘要。
-4. 提交点四：工具描述增强、AgentRunner 接入和回归测试。
-5. 提交点五：README、人工对比场景和端到端验收。
+1. 提交点一：权限核心类型、黑名单、规则解析和路径沙箱。
+2. 提交点二：PermissionManager、ToolExecutor 集成和权限模式。
+3. 提交点三：CLI、TUI 人在回路和永久规则写入。
+4. 提交点四：Agent Loop/Plan Mode 回归、README、端到端验收。

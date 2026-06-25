@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from monkeycode.messages import ToolCall
+from monkeycode.permissions import PermissionManager, PermissionMode, PermissionPrompter, PermissionRuleStore
 from monkeycode.tools.base import ToolContext, ToolResult
 from monkeycode.tools.registry import ToolRegistry
 
@@ -19,12 +20,21 @@ class ToolExecutor:
         workspace_root: Path,
         default_timeout_seconds: float = 10.0,
         max_output_chars: int = 12000,
+        permission_manager: PermissionManager | None = None,
+        permission_mode: PermissionMode | str = PermissionMode.DEFAULT,
+        permission_rule_store: PermissionRuleStore | None = None,
+        permission_prompter: PermissionPrompter | None = None,
     ) -> None:
         self.registry = registry
         self.context = ToolContext(
             workspace_root=workspace_root.resolve(),
             default_timeout_seconds=default_timeout_seconds,
             max_output_chars=max_output_chars,
+        )
+        self.permission_manager = permission_manager or PermissionManager(
+            mode=permission_mode,
+            rule_store=permission_rule_store or PermissionRuleStore.empty(self.context.workspace_root),
+            prompter=permission_prompter,
         )
 
     def execute(self, tool_call: ToolCall) -> ToolResult:
@@ -51,20 +61,36 @@ class ToolExecutor:
         if schema_error:
             return _error(tool.name, "schema_validation_failed", schema_error)
 
+        permission = self.permission_manager.authorize(
+            tool.name,
+            arguments,
+            self.registry.policy(tool.name),
+            self.context.workspace_root,
+        )
+        if not permission.allowed:
+            return permission.denial_result or _error(
+                tool.name,
+                "permission_denied",
+                "permission denied",
+            )
+
         started = time.monotonic()
         timeout_seconds = _tool_timeout(arguments, self.context.default_timeout_seconds)
         if getattr(tool, "uses_internal_timeout", False):
             try:
                 result = tool.execute(arguments, self.context)
             except Exception as exc:
+                metadata = permission.decision.metadata(permission.target)
+                metadata["duration_ms"] = int((time.monotonic() - started) * 1000)
                 return ToolResult(
                     tool_name=tool.name,
                     success=False,
                     error_type="tool_exception",
                     error_message=f"{exc.__class__.__name__}: {exc}",
-                    metadata={"duration_ms": int((time.monotonic() - started) * 1000)},
+                    metadata=metadata,
                 )
             metadata = dict(result.metadata)
+            metadata.update(permission.decision.metadata(permission.target))
             metadata.setdefault("duration_ms", int((time.monotonic() - started) * 1000))
             return ToolResult(
                 tool_name=result.tool_name,
@@ -83,24 +109,29 @@ class ToolExecutor:
             except FutureTimeoutError:
                 future.cancel()
                 pool.shutdown(wait=False, cancel_futures=True)
+                metadata = permission.decision.metadata(permission.target)
+                metadata["duration_ms"] = int((time.monotonic() - started) * 1000)
                 return ToolResult(
                     tool_name=tool.name,
                     success=False,
                     error_type="tool_timeout",
                     error_message=f"tool timed out after {timeout_seconds:g} seconds",
-                    metadata={"duration_ms": int((time.monotonic() - started) * 1000)},
+                    metadata=metadata,
                 )
         except Exception as exc:
+            metadata = permission.decision.metadata(permission.target)
+            metadata["duration_ms"] = int((time.monotonic() - started) * 1000)
             return ToolResult(
                 tool_name=tool.name,
                 success=False,
                 error_type="tool_exception",
                 error_message=f"{exc.__class__.__name__}: {exc}",
-                metadata={"duration_ms": int((time.monotonic() - started) * 1000)},
+                metadata=metadata,
             )
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
         metadata = dict(result.metadata)
+        metadata.update(permission.decision.metadata(permission.target))
         metadata.setdefault("duration_ms", int((time.monotonic() - started) * 1000))
         return ToolResult(
             tool_name=result.tool_name,

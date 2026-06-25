@@ -9,6 +9,7 @@ from monkeycode.agent import AgentRunner
 from monkeycode.config import AppConfig
 from monkeycode.events import AgentConfig, AgentEvent, AgentMode, CancellationToken
 from monkeycode.errors import MonkeyCodeError
+from monkeycode.permissions import HumanDecision, PermissionDecision, PermissionRequest
 from monkeycode.providers.base import ChatProvider
 from monkeycode.session import ChatSession
 from monkeycode.tools.executor import ToolExecutor
@@ -96,6 +97,35 @@ def _write_text(stdout: TextIO, text: str) -> None:
         stdout.write(safe_text)
 
 
+class TuiPermissionPrompter:
+    def __init__(self, stdin: TextIO, stdout: TextIO) -> None:
+        self.stdin = stdin
+        self.stdout = stdout
+
+    def prompt(self, request: PermissionRequest, decision: PermissionDecision) -> HumanDecision:
+        _write_text(self.stdout, "\n[permission] 需要确认工具调用\n")
+        _write_text(self.stdout, f"tool: {request.tool_name}\n")
+        _write_text(self.stdout, f"target: {_compact(request.target or '-')}\n")
+        _write_text(self.stdout, f"mode: {request.mode.value}\n")
+        _write_text(self.stdout, f"risk: {_risk_text(request)}\n")
+        _write_text(self.stdout, f"reason: {decision.reason}\n")
+        _write_text(self.stdout, "[y] 本次允许 / [s] 本会话允许 / [p] 永久允许 / [n] 拒绝 > ")
+        self.stdout.flush()
+        choice = self.stdin.readline()
+        if choice == "":
+            _write_text(self.stdout, "\n")
+            self.stdout.flush()
+            return HumanDecision.DENY
+        normalized = choice.strip().lower()
+        if normalized in {"y", "yes"}:
+            return HumanDecision.ALLOW_ONCE
+        if normalized in {"s", "session"}:
+            return HumanDecision.ALLOW_SESSION
+        if normalized in {"p", "permanent"}:
+            return HumanDecision.ALLOW_PERMANENT
+        return HumanDecision.DENY
+
+
 def run_chat_loop(
     config: AppConfig,
     provider: ChatProvider,
@@ -106,6 +136,8 @@ def run_chat_loop(
 ) -> int:
     session = ChatSession()
     mode = AgentMode.EXECUTE
+    if tool_executor is not None:
+        tool_executor.permission_manager.set_prompter(TuiPermissionPrompter(stdin, stdout))
     agent = AgentRunner(
         provider,
         tool_executor=tool_executor,
@@ -224,3 +256,19 @@ def _cache_summary(cache_usage: object) -> str | None:
     if cached is not None:
         return f"{provider} cached={cached}"
     return f"{provider} available"
+
+
+def _compact(text: str, *, limit: int = 160) -> str:
+    normalized = " ".join(text.split())
+    if len(normalized) <= limit:
+        return normalized
+    return normalized[: limit - 3] + "..."
+
+
+def _risk_text(request: PermissionRequest) -> str:
+    labels = {
+        "run_command": "会在当前 workspace 执行 shell 命令",
+        "write_file": "会创建或覆盖 workspace 内文件",
+        "edit_file": "会修改 workspace 内文件",
+    }
+    return labels.get(request.tool_name, request.risk_summary)

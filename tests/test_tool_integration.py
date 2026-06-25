@@ -4,6 +4,7 @@ from io import StringIO
 
 from monkeycode.config import AppConfig, SecretValue
 from monkeycode.messages import StreamEvent, ToolCall
+from monkeycode.permissions import PermissionMode
 from monkeycode.tools import create_default_executor
 from monkeycode.tui import run_chat_loop
 
@@ -159,7 +160,7 @@ def test_tui_executes_one_tool_round_and_streams_final_reply(tmp_path) -> None:
     code = run_chat_loop(
         config(),
         provider,
-        tool_executor=create_default_executor(tmp_path),
+        tool_executor=create_default_executor(tmp_path, permission_mode=PermissionMode.ALLOW),
         stdin=StringIO("read readme\nquit\n"),
         stdout=stdout,
     )
@@ -182,7 +183,7 @@ def test_tui_stops_repeating_tool_loop_at_iteration_limit(tmp_path) -> None:
     run_chat_loop(
         config(),
         provider,
-        tool_executor=create_default_executor(tmp_path),
+        tool_executor=create_default_executor(tmp_path, permission_mode=PermissionMode.ALLOW),
         stdin=StringIO("read readme\nquit\n"),
         stdout=stdout,
     )
@@ -204,7 +205,7 @@ def test_tui_falls_back_to_tool_result_when_final_response_is_tool_markup(tmp_pa
     run_chat_loop(
         config(),
         provider,
-        tool_executor=create_default_executor(tmp_path),
+        tool_executor=create_default_executor(tmp_path, permission_mode=PermissionMode.ALLOW),
         stdin=StringIO("find python files\nquit\n"),
         stdout=stdout,
     )
@@ -224,7 +225,7 @@ def test_tui_continues_after_tool_failure_until_final_answer(tmp_path) -> None:
     run_chat_loop(
         config(),
         provider,
-        tool_executor=create_default_executor(tmp_path),
+        tool_executor=create_default_executor(tmp_path, permission_mode=PermissionMode.ALLOW),
         stdin=StringIO("find entry\nquit\n"),
         stdout=stdout,
     )
@@ -244,7 +245,7 @@ def test_tui_strips_chinese_count_instruction_from_edit_content(tmp_path) -> Non
     run_chat_loop(
         config(),
         provider,
-        tool_executor=create_default_executor(tmp_path),
+        tool_executor=create_default_executor(tmp_path, permission_mode=PermissionMode.ALLOW),
         stdin=StringIO("用editfile把note的内容改成编辑两个字\nquit\n"),
         stdout=StringIO(),
     )

@@ -1,561 +1,474 @@
-# MonkeyCode 结构化系统提示与缓存阶段技术设计
+# MonkeyCode 五层权限系统技术设计
 
 ## 架构概览
 
-本阶段把当前单个 `SYSTEM_PROMPT` 字符串替换为一套结构化提示构建流程。目标架构如下：
+权限系统作为工具执行前的统一网关接入 MonkeyCode。整体调用链保持现有 Agent Loop 不变：
 
-1. Prompt 模块负责维护稳定系统提示模块、可选模块、动态环境补充和模式补充。
-2. AgentRunner 在每轮请求前根据当前会话模式、迭代轮次和环境上下文请求 Prompt 模块生成提示包。
-3. Provider 不再直接读取固定字符串，而是接收 Prompt 模块生成的 ProviderPromptPayload。
-4. Provider 根据协议能力把稳定系统提示、工具定义和动态补充内容映射到各自 API 请求格式。
-5. Provider 解析 usage 中的缓存字段，并通过现有 `usage` 事件或扩展后的 usage 元数据传给 AgentRunner/TUI。
-6. TUI 只显示简洁缓存状态或调试摘要，不直接参与提示拼装。
+1. 模型在流式响应中请求工具调用。
+2. `ToolScheduler` 负责按读写安全性分批调度工具。
+3. `ToolExecutor` 完成工具查找、JSON 参数解析和 schema 校验。
+4. 权限系统在真实工具执行前做统一决策。
+5. 决策为允许时执行工具；决策为拒绝时返回结构化 `ToolResult`。
+6. Agent Loop 将工具结果写回对话历史，模型继续下一轮判断。
 
-设计核心是把提示内容分成三层：
+五层防御按固定顺序判断：
 
-- 稳定层：固定系统提示模块、工具描述强化、可选但稳定的扩展模块。
-- 动态系统层：环境信息、当前模式、轮次提醒、临时系统补充。
-- 对话层：用户消息、assistant 消息、工具调用和工具结果。
+1. 危险命令黑名单：只针对命令工具，命中后硬拒绝，不受配置、模式和人工确认影响。
+2. 路径沙箱：对可识别路径先解析真实路径，再限制在 workspace 内，越界硬拒绝。
+3. 会话临时规则：由人在回路选择“本会话允许”产生，只存在内存中，优先级最高。
+4. YAML 分层规则：本地级 > 项目级 > 用户级，命中后直接 allow 或 deny。
+5. 权限模式与人在回路：规则未命中时，根据 strict/default/allow 得出 allow、deny 或 ask；ask 交给用户确认。
 
-稳定层尽量保持字节级一致，动态系统层和对话层放在后面，减少缓存前缀被打破的概率。
+Plan Mode 保持独立边界：`ToolScheduler` 仍先拒绝计划模式下的副作用工具。权限系统不能放松 Plan Mode，只能在被 Plan Mode 允许的工具上继续判断权限。
 
-## 模块划分
+## 组件划分
 
-### PromptModule
-
-职责：
-
-- 表示一段可拼装的提示模块。
-- 携带模块名称、优先级、内容、稳定性和是否允许缓存。
-- 支持固定模块和可选模块统一排序。
-
-固定模块按以下顺序排列：
-
-1. identity
-2. system_constraints
-3. task_modes
-4. action_execution
-5. tool_usage
-6. tone_style
-7. text_output
-
-可选模块排在固定模块之后：
-
-1. custom_instructions
-2. active_skills
-3. long_term_memory
-
-### PromptBuilder
+### PermissionManager
 
 职责：
 
-- 接收 PromptContext，输出 PromptRenderResult。
-- 渲染稳定系统提示前缀。
-- 渲染动态补充指令。
-- 渲染模式补充指令。
-- 确保模块之间空行分隔。
-- 保证相同稳定输入产生相同稳定输出。
+- 接收工具名、已解析参数、工具策略和当前 workspace。
+- 按五层顺序输出最终权限决策。
+- 将拒绝转换为结构化权限错误结果。
+- 调用人在回路确认器，并根据用户选择更新本次、本会话或本地永久规则。
 
-PromptBuilder 不负责：
+接入点：
 
-- 读取真实项目指令文件。
-- 查询长期记忆。
-- 调用 Provider。
-- 打印 TUI 输出。
+- `ToolExecutor.execute()` 在 schema 校验通过后、工具真实执行前调用。
+- `ToolExecutor` 构造时接收可选 `PermissionManager`；未传时使用默认权限管理器。
 
-### PromptContext
+### PermissionRuleStore
 
 职责：
 
-- 描述构建提示所需的动态上下文。
-- 包括工作目录、平台、当前日期、当前模式、Agent 迭代轮次、用户请求轮次、可用工具摘要和会话级注入状态。
+- 加载用户级、项目级、本地级 YAML 权限规则。
+- 校验规则格式和结果值。
+- 按优先级返回首个匹配规则。
+- 支持写入本地级永久规则。
 
-PromptContext 中的信息默认不进入稳定缓存前缀。
+配置路径：
 
-### DynamicInstructionInjector
+- 用户级：`~/.monkeycode/permissions.yaml`
+- 项目级：`<workspace>/monkeycode.permissions.yaml`
+- 本地级：`<workspace>/.monkeycode/permissions.local.yaml`
 
-职责：
+规则格式：
 
-- 生成带特殊标签的系统级补充指令。
-- 根据模式和轮次决定注入完整规则、中等规则或精简提醒。
-- 维护注入频率策略，不让长模式说明每轮重复。
-
-建议标签：
-
-```text
-<monkeycode_context type="runtime">
-...
-</monkeycode_context>
+```yaml
+rules:
+  run_command(git *): allow
+  run_command(rm *): deny
+  write_file(*.env): deny
 ```
 
-```text
-<monkeycode_instruction type="mode" mode="plan">
-...
-</monkeycode_instruction>
-```
-
-这些标签只作为模型上下文，不作为用户消息内容展示。
-
-### PromptRenderResult
+### PermissionRuleMatcher
 
 职责：
 
-- 承载 PromptBuilder 的结果。
-- 区分 stable_system_text、dynamic_system_messages、cacheable_blocks 和 diagnostics。
-- 供 Provider 按协议转换。
+- 解析 `tool(pattern)` 规则键。
+- 对工具名做精确匹配。
+- 对目标值做精确或 glob 匹配。
+- 将不同工具参数归一化为可匹配目标值。
 
-### ProviderPromptPayload
+目标值规则：
 
-职责：
+- `run_command` 使用 `command` 参数。
+- 文件类工具使用 `path` 参数。
+- 搜索类工具优先使用 `path`、`pattern` 或 `query` 中最能表达目标范围的字段。
+- 无可识别目标值时使用空字符串，仍允许 `tool(*)` 规则匹配。
 
-- 表示 Provider 层可消费的提示结构。
-- 保留稳定内容在前、动态内容在后、对话历史最后的顺序。
-- 允许 Provider 按自身协议选择显式缓存或自动缓存降级。
-
-### CacheUsage
-
-职责：
-
-- 统一不同 Provider 返回的缓存命中信息。
-- 支持 OpenAI 兼容字段和 Anthropic 字段。
-- 字段缺失时返回 unknown，而不是抛错。
-
-### Tool Description Enhancer
+### DangerousCommandGuard
 
 职责：
 
-- 在工具定义导出给 Provider 前补充工具使用规则。
-- 把关键规则放到工具描述中，例如：
-  - 读文件优先用 `read_file`
-  - 查文件优先用 `find_files`
-  - 搜内容优先用 `search_code`
-  - 编辑前必须先读取目标文件
-  - `edit_file` 必须唯一原文匹配
-  - `run_command` 失败后根据结构化错误调整
+- 维护不可配置绕过的危险命令正则列表。
+- 在 `run_command` 执行前判断 `command` 文本。
+- 命中时返回 `deny`，并标注 `permission_layer=blacklist`。
 
-该模块只强化描述，不改变工具执行权限。
+黑名单覆盖类别：
+
+- 递归删除根目录或系统路径。
+- Windows / PowerShell 强制删除系统目录或用户主目录。
+- 格式化磁盘、删除卷、清空分区等磁盘破坏命令。
+- 关停或破坏关键系统路径的明显高危命令形态。
+
+### PathSandbox
+
+职责：
+
+- 统一识别工具参数中的路径字段。
+- 使用现有 `WorkspaceGuard` 解析真实路径并判断 workspace 前缀。
+- 对越界路径返回硬拒绝。
+
+设计决策：
+
+- 文件工具内部已有 `WorkspaceGuard`，权限层仍要做前置路径检查，用来保证“执行前拒绝”的一致行为和统一 metadata。
+- 对不存在但即将写入的路径，解析父路径并判断父路径位于 workspace 内。
+- 搜索工具遍历 workspace 时不允许扩大 root；如果未来加入可选 root 参数，也必须经过沙箱。
+
+### PermissionModePolicy
+
+职责：
+
+- 在规则未命中时，根据权限模式给出 allow、deny 或 ask。
+
+模式语义：
+
+- `strict`：读类工具可允许；写类和命令类工具在无明确 allow 时进入 ask，非交互时 deny。
+- `default`：读类工具允许；写类和命令类工具 ask。
+- `allow`：除黑名单和路径沙箱外允许；仍保留 Plan Mode 拒绝。
+
+工具类别来自现有 `ToolPolicy.category`：
+
+- `read`：读类工具。
+- `write`：写入或编辑文件。
+- `command`：命令执行。
+- 其他类别默认按有副作用处理。
+
+### PermissionPrompter
+
+职责：
+
+- 在 TUI 中展示人工确认提示。
+- 接收用户选择：本次允许、本会话允许、永久允许、拒绝。
+- 非交互输入或 EOF 时返回拒绝。
+
+提示内容：
+
+- 工具名。
+- 关键参数摘要。
+- 当前权限模式。
+- 未命中规则说明或风险说明。
+- 可选输入：`y` 本次允许、`s` 本会话允许、`p` 永久允许、`n` 拒绝。
+
+集成方式：
+
+- `run_chat_loop()` 创建 TUI prompter 并传给默认工具执行器。
+- 测试和非交互场景可使用默认拒绝 prompter 或脚本化 prompter。
 
 ## 核心接口
 
-### PromptBuilder
+### PermissionMode
 
-建议接口：
+枚举值：
 
-```text
-build(context, optional_modules=None) -> PromptRenderResult
-```
+- `strict`
+- `default`
+- `allow`
 
-输入：
-
-- 当前工作目录
-- 当前平台
-- 当前日期
-- 当前 AgentMode
-- 当前 turn index
-- 当前 iteration
-- 可用工具摘要
-- 模式注入状态
-- 可选模块内容
-
-输出：
-
-- stable_system_text
-- dynamic_system_messages
-- module_order
-- cacheable_blocks
-- diagnostics
-
-### DynamicInstructionInjector
-
-建议接口：
+CLI 参数：
 
 ```text
-render(context, injection_state) -> DynamicInstruction
+--permission-mode strict|default|allow
 ```
 
-输出分级：
+未传时使用 `default`。
 
-- full：进入模式首轮或达到重复间隔。
-- medium：需要提醒但不必完整展开。
-- compact：普通轮次只给短提醒。
+### PermissionDecision
 
-默认策略：
+字段：
 
-- 模式切换后的首轮使用 full。
-- 每 4 个 Agent 迭代或每 3 个用户请求重复 medium。
-- 其他轮次使用 compact。
+- `action`: `allow`、`deny`、`ask`
+- `reason`: 用户和模型可理解的原因
+- `layer`: `blacklist`、`sandbox`、`session`、`local`、`project`、`user`、`mode`、`human`
+- `rule`: 命中的规则字符串，可为空
+- `mode`: 当前权限模式
+- `metadata`: 扩展信息，例如匹配目标、风险类别、路径解析结果
 
-### Provider
+### PermissionRequest
 
-现有接口建议演进为：
+字段：
+
+- `tool_name`
+- `arguments`
+- `tool_policy`
+- `workspace_root`
+- `mode`
+- `match_target`
+- `risk_summary`
+
+### PermissionPrompter
+
+接口语义：
 
 ```text
-stream_chat(messages, tools=None, *, allow_tool_calls=True, prompt_payload=None)
+confirm(request, decision_context) -> human decision
 ```
 
-兼容策略：
+返回结果：
 
-- `prompt_payload` 为空时，使用默认 PromptBuilder 结果。
-- 旧测试或旧调用仍可工作。
-- Provider 内部不再直接依赖固定 `SYSTEM_PROMPT`。
+- `allow_once`
+- `allow_session`
+- `allow_permanent`
+- `deny`
 
-### CacheUsageParser
+### ToolResult 权限元数据
 
-建议接口：
+权限拒绝时返回：
 
-```text
-parse_cache_usage(provider_name, usage) -> CacheUsage
-```
+- `success=False`
+- `error_type="permission_denied"` 或更具体的 `dangerous_command_denied`、`path_outside_workspace`
+- `error_message` 为用户和模型可读的拒绝原因
+- `metadata.permission_decision`
+- `metadata.permission_layer`
+- `metadata.permission_rule`
+- `metadata.permission_mode`
+- `metadata.permission_target`
 
-OpenAI 兼容识别：
+## 数据结构
 
-- `usage.prompt_tokens_details.cached_tokens`
-- `usage.input_tokens_details.cached_tokens`
-- 兼容扁平或代理服务返回的 `cached_tokens`
+### PermissionRule
 
-Anthropic 识别：
+字段：
 
-- `cache_creation_input_tokens`
-- `cache_read_input_tokens`
-- 兼容嵌套 usage 中同名字段
+- `raw_key`
+- `tool_name`
+- `pattern`
+- `effect`: `allow` 或 `deny`
+- `layer`: `user`、`project`、`local`、`session`
+- `source_path`
 
-## 核心数据结构
+### PermissionConfig
 
-### PromptModule
+字段：
+
+- `rules`: 权限规则列表
+- `source_path`: 配置来源路径
+- `layer`: 配置层级
+
+### SessionPermissionRules
+
+字段：
+
+- 当前进程内的 `PermissionRule` 列表
+- 仅由“本会话允许”写入
+- 不落盘
+
+### DangerousCommandPattern
 
 字段：
 
 - `name`
-- `priority`
-- `content`
-- `stable`
-- `cacheable`
-- `enabled`
+- `pattern`
+- `message`
 
-### PromptContext
+## 模块交互和数据流
 
-字段：
+### 工具执行路径
 
-- `workspace_root`
-- `platform`
-- `current_date`
-- `mode`
-- `turn_index`
-- `iteration`
-- `available_tools`
-- `tool_policy_summary`
-- `session_flags`
+1. `ToolScheduler` 收到工具调用。
+2. Plan Mode 先拒绝计划模式下的副作用工具。
+3. `ToolExecutor` 查找工具、解析参数、执行 schema 校验。
+4. `PermissionManager` 构造权限请求。
+5. `DangerousCommandGuard` 检查命令黑名单。
+6. `PathSandbox` 检查可识别路径。
+7. `PermissionRuleStore` 依次检查会话、本地、项目、用户规则。
+8. `PermissionModePolicy` 处理未命中情况。
+9. 如需人工确认，`PermissionPrompter` 获取用户选择。
+10. allow 时执行工具；deny 时返回结构化工具结果。
+11. Agent Loop 将结果写回模型上下文。
 
-### PromptRenderResult
+### 人在回路路径
 
-字段：
+1. 权限决策为 ask。
+2. TUI 显示确认提示并读取输入。
+3. 用户选择本次允许：当前调用继续，不新增规则。
+4. 用户选择本会话允许：新增会话规则，当前调用继续。
+5. 用户选择永久允许：写入本地级 YAML，当前调用继续。
+6. 用户拒绝或输入结束：返回权限拒绝工具结果。
 
-- `stable_system_text`
-- `dynamic_system_messages`
-- `module_order`
-- `cacheable_blocks`
-- `diagnostics`
+### 配置加载路径
 
-### DynamicInstruction
+1. CLI 创建工具执行器时传入 workspace。
+2. 权限规则加载器读取用户级、项目级、本地级配置。
+3. 缺失文件视为无规则。
+4. YAML 格式错误、规则键错误、结果值非法时抛配置错误。
+5. 永久允许时确保 `.monkeycode` 目录存在，并更新本地级 YAML。
 
-字段：
+## 关键技术决策及理由
 
-- `tag`
-- `kind`
-- `mode`
-- `level`
-- `content`
-- `stable = false`
-
-### CacheUsage
-
-字段：
-
-- `provider`
-- `available`
-- `cache_read_tokens`
-- `cache_creation_tokens`
-- `cached_tokens`
-- `raw_usage`
-
-## 数据流
-
-### 普通聊天路径
-
-1. TUI 读取用户输入。
-2. AgentRunner 构造 PromptContext。
-3. PromptBuilder 渲染稳定系统提示和动态补充。
-4. Provider 把提示包转换为 API 请求。
-5. 模型流式返回文本。
-6. Provider 解析 usage 和缓存字段。
-7. AgentRunner 产出文本和 usage 事件。
-8. TUI 显示文本，必要时显示简洁缓存摘要。
-
-### 工具调用路径
-
-1. AgentRunner 获取当前模式下可用工具。
-2. Tool Description Enhancer 强化工具描述。
-3. PromptBuilder 渲染稳定系统提示，强调跨工具通用规则。
-4. Provider 把工具定义放在稳定前缀区域。
-5. 模型请求工具。
-6. ToolScheduler 执行工具并回灌结果。
-7. 下一轮重复 PromptBuilder，但稳定提示和工具描述保持一致。
-
-### Plan Mode 路径
-
-1. 用户输入 `/plan`。
-2. TUI 切换 mode 为 plan。
-3. AgentRunner 首轮构造 PromptContext 时标记 mode changed。
-4. DynamicInstructionInjector 注入 full 计划模式规则。
-5. Provider 只接收读类工具，或 ToolScheduler 拒绝副作用工具。
-6. 后续轮次按注入频率切换 medium 或 compact。
-7. 用户输入 `/do` 后切换回 execute，注入执行模式补充。
-
-### 缓存验证路径
-
-1. Provider 接收 PromptRenderResult。
-2. 支持显式缓存的 Provider 给稳定系统提示或工具描述添加缓存标记。
-3. Provider 流式处理完成后解析 usage。
-4. CacheUsageParser 统一缓存字段。
-5. AgentRunner 通过 usage 事件携带 CacheUsage。
-6. 测试和人工验收读取缓存字段，判断是否有命中或字段不可用。
-
-## Provider 适配设计
-
-### OpenAI 兼容 Provider
-
-请求构造：
-
-- 稳定系统提示放在第一条 system message。
-- 动态补充指令作为后续 system/developer 等价消息；如果兼容后端只支持 system/user/assistant，则追加为 system message。
-- 对话历史保持在动态补充之后。
-- 工具定义保持稳定顺序。
-
-缓存策略：
-
-- OpenAI 兼容接口主要依赖自动缓存和稳定前缀。
-- 若配置显式提供 `prompt_cache_key` 或 `prompt_cache_retention`，Provider 透传到请求。
-- 不把动态环境信息放到第一条稳定 system message 中。
-
-usage 解析：
-
-- 优先读取 `prompt_tokens_details.cached_tokens`。
-- 兼容读取 `input_tokens_details.cached_tokens`。
-- 字段不存在时返回 unknown。
-
-### Anthropic Provider
-
-请求构造：
-
-- `system` 使用 content block 数组，而不是单个字符串时，可以把稳定系统提示块和动态补充块分开。
-- 稳定系统提示块可添加 `cache_control: {"type": "ephemeral"}`。
-- 工具定义可在最后一个稳定工具或系统块上添加缓存控制，具体位置由 Provider 能力配置决定。
-- 动态补充块不加缓存控制。
-
-缓存策略：
-
-- 显式缓存优先使用稳定系统提示和工具定义。
-- 保持 `tools -> system -> messages` 的稳定层级顺序。
-- 不支持或配置关闭缓存时，仍按稳定前缀顺序发送。
-
-usage 解析：
-
-- 读取 `cache_creation_input_tokens`。
-- 读取 `cache_read_input_tokens`。
-- 字段不存在时返回 unknown。
-
-## 工具描述强化设计
-
-工具描述强化分两层：
-
-1. 全局提示中的通用规则：
-   - 先观察再修改。
-   - 需要文件内容时优先使用专用工具。
-   - 修改文件前必须理解目标上下文。
-   - 工具失败是观察结果，应根据错误调整。
-
-2. 每个工具描述中的具体规则：
-   - `read_file`：读取工作区文件内容，不用于查找文件列表。
-   - `find_files`：按模式找文件，适合入口文件定位。
-   - `search_code`：搜索内容，适合定位符号、函数、文本。
-   - `write_file`：会创建或覆盖文件，有副作用。
-   - `edit_file`：必须提供唯一 old_text，匹配不到或多次匹配都不会修改。
-   - `run_command`：有副作用或环境风险，失败时返回 stdout/stderr/exit_code。
-
-描述增强应稳定、可测试，并保持导出顺序固定。
-
-## 模式注入频率设计
-
-### 注入状态
-
-记录：
-
-- 当前模式
-- 模式进入时的用户轮次
-- 上一次完整注入轮次
-- 上一次中等注入轮次
-- 当前 Agent iteration
-
-### 默认频率
-
-- 模式切换首轮：full。
-- 每 3 个用户请求：medium。
-- Agent 内部每 4 次 iteration：medium。
-- 其他轮次：compact。
-
-### Plan Mode full 内容
-
-包括：
-
-- 当前处于计划模式。
-- 只允许读类工具。
-- 禁止写文件、改文件、执行命令。
-- 输出应是计划、风险和步骤。
-- 不要声称已经修改工作区。
-
-### Execute Mode full 内容
-
-包括：
-
-- 当前处于执行模式。
-- 可使用完整工具集。
-- 修改前仍需读文件和理解上下文。
-- 工具失败后根据错误调整。
-
-## 关键技术决策
-
-### 使用结构化 PromptBuilder，而不是继续拼接常量字符串
+### 权限网关放在 ToolExecutor，而不是每个工具内部
 
 理由：
 
-- 模块顺序可测试。
-- 后续插入 Skill、记忆、项目指令时不需要重写 Provider。
-- 稳定/动态分离可以被明确表达。
+- 可以保证所有工具统一经过权限检查。
+- 避免每个工具重复实现规则、模式和人工确认逻辑。
+- 仍保留工具内部校验作为第二道防线。
 
-### 动态补充使用特殊标签
-
-理由：
-
-- 标签能让模型把内容识别为运行时上下文。
-- 标签比普通自然语言更不容易被误认为用户问题。
-- 标签可被测试断言。
-
-### 缓存策略 Provider 分层实现
+### Plan Mode 仍由 ToolScheduler 先处理
 
 理由：
 
-- OpenAI 和 Anthropic 的缓存控制能力不同。
-- Provider 最了解自身请求格式。
-- PromptBuilder 只负责标记稳定性，不直接写协议字段。
+- Plan Mode 是任务模式限制，不是用户授权问题。
+- 即使用户选择 `allow` 权限模式，也不能让计划模式写文件或执行命令。
+- 保持上一章 Agent Loop 的调度模型稳定。
 
-### 工具描述和全局提示双重强化
-
-理由：
-
-- 模型选择工具时会同时参考系统提示和工具 schema。
-- 工具局部描述适合放具体使用条件。
-- 全局提示适合放跨工具原则和安全边界。
-
-### 缓存命中只作为观测，不作为强依赖
+### 黑名单和路径沙箱不允许配置覆盖
 
 理由：
 
-- 兼容后端可能不返回缓存字段。
-- 短 prompt 可能达不到缓存阈值。
-- 缓存命中受 Provider 和路由影响，不应影响任务执行正确性。
+- 这两层属于安全硬边界。
+- 用户配置和人工确认只能降低普通操作打断，不能绕过明显破坏性风险。
+
+### 永久允许默认写入本地级配置
+
+理由：
+
+- 只影响当前项目本机环境。
+- 不默认污染用户全局配置。
+- 不鼓励把个人信任选择提交给团队。
+
+### 规则匹配使用工具名和单一目标值
+
+理由：
+
+- 用户给定格式是 `工具名(模式)`，简单可读。
+- 对当前六个核心工具足够表达常见需求。
+- 复杂多字段策略留给未来权限系统增强，不在本阶段扩展。
+
+### 非交互场景默认拒绝 ask
+
+理由：
+
+- 无法获得明确授权时不能默认执行敏感操作。
+- 便于测试和脚本运行形成稳定结果。
+
+## 错误处理
+
+1. 黑名单拒绝：
+   - `error_type="dangerous_command_denied"`
+   - metadata 标注 `permission_layer="blacklist"`
+2. 路径越界：
+   - `error_type="path_outside_workspace"`
+   - metadata 标注 `permission_layer="sandbox"`
+3. 规则拒绝：
+   - `error_type="permission_denied"`
+   - metadata 标注命中层级和规则。
+4. 人工拒绝：
+   - `error_type="permission_denied"`
+   - metadata 标注 `permission_layer="human"`。
+5. 配置错误：
+   - 启动或加载时返回清晰配置错误，提示具体文件和规则。
+
+所有工具权限拒绝都必须返回工具结果，不抛出未捕获异常；只有配置加载错误属于启动阶段配置错误。
+
+## 测试设计
+
+### 单元测试
+
+- 危险命令黑名单：
+  - `rm -rf /`
+  - PowerShell 递归强制删除系统路径
+  - 格式化磁盘类命令
+  - 在 `allow` 模式和 allow 规则下仍拒绝
+- 路径沙箱：
+  - `../secret.txt`
+  - 绝对路径指向 workspace 外
+  - symlink 指向 workspace 外
+  - 写入不存在文件时父目录越界
+- 规则引擎：
+  - 精确匹配
+  - glob 匹配
+  - 本地覆盖项目，项目覆盖用户
+  - 会话规则最高优先级
+  - 非法规则格式报错
+- 权限模式：
+  - strict 下敏感工具 ask 或 deny
+  - default 下读工具 allow，写和命令 ask
+  - allow 下普通写和命令 allow
+- 人在回路：
+  - 本次允许不产生规则
+  - 本会话允许产生内存规则
+  - 永久允许写入本地 YAML
+  - EOF 默认拒绝
+
+### 集成测试
+
+- `run_command(git status)` 在规则 allow 时执行。
+- `write_file(.env)` 被 deny 规则拒绝，文件不被创建。
+- 权限拒绝结果进入会话历史，模型第二轮可以改用其他工具。
+- Plan Mode 下 `run_command` 仍被计划模式拒绝，不被权限 allow 绕过。
+- TUI 权限提示不泄露 API key。
+
+### 端到端测试
+
+按 `AGENTS.md` 优先使用 tmux：
+
+1. 启动 MonkeyCode。
+2. 请求执行危险命令，观察黑名单拒绝。
+3. 请求执行允许的 `git status`，观察规则放行。
+4. 请求写入文件，观察人工确认。
+5. 请求越界路径，观察沙箱拒绝。
+6. 检查 Agent Loop 是否继续输出最终回复。
+
+如果当前 Windows 环境没有 tmux，记录 `tmux` 缺失，并使用 PowerShell stdin/stdout 脚本替代上述流程。
 
 ## 风险和回退方案
 
-### 提示变长导致短请求成本增加
+### 黑名单误拦截正常命令
 
 风险：
 
-- 模块化提示可能比原来的全局提示更长。
+- 正则过宽可能拦截用户本来想运行的安全命令。
 
-回退方案：
+回退：
 
-- 保持固定模块简洁。
-- 把细节放进工具描述，避免全局重复。
-- 模式补充采用 full/medium/compact 频率控制。
+- 黑名单只覆盖明显高危模式。
+- 返回错误信息说明命中的风险类别。
+- 用户可换用更具体、更安全的命令，但不能配置绕过黑名单。
 
-### 兼容 Provider 不支持多 system message
-
-风险：
-
-- 某些 OpenAI 兼容服务只接受简单 messages 格式。
-
-回退方案：
-
-- 将动态补充作为追加 system message。
-- 若服务不支持多 system，可合并为一条 system，但保持稳定内容在前，动态内容在后。
-- Provider 测试覆盖请求体结构。
-
-### 显式缓存字段导致 Provider 报错
+### 人工确认阻塞自动化测试
 
 风险：
 
-- 非官方兼容后端可能不接受 `cache_control` 或缓存参数。
+- TUI 确认会阻塞非交互测试。
 
-回退方案：
+回退：
 
-- 缓存能力由 ProviderCapability 控制。
-- 默认只对 Anthropic 官方协议启用显式缓存。
-- OpenAI 兼容默认依赖自动缓存，不强塞不兼容字段。
+- 非交互 prompter 默认拒绝。
+- 测试使用脚本化 prompter 注入选择。
 
-### 动态补充被模型当作用户消息
-
-风险：
-
-- 如果注入角色或标签设计不清晰，模型可能直接回应补充指令。
-
-回退方案：
-
-- 补充内容放 system/developer 等价消息。
-- 使用明确标签和说明。
-- 增加测试和人工场景验证。
-
-### 缓存字段解析不完整
+### 永久规则写入影响仓库状态
 
 风险：
 
-- Provider usage 字段可能有不同命名或嵌套。
+- `.monkeycode/permissions.local.yaml` 可能出现在工作区。
 
-回退方案：
+回退：
 
-- CacheUsageParser 做多路径兼容。
-- 原始 usage 保留在 raw_usage 里。
-- 未识别时标记 unknown，不影响 Agent Loop。
+- 将本地权限文件加入 `.gitignore`。
+- 测试在临时目录验证写入。
+
+### 规则格式过于简单
+
+风险：
+
+- 单一 `tool(pattern)` 无法表达复杂条件。
+
+回退：
+
+- 本阶段只支持计划中的简单格式。
+- 后续如需复杂策略，可扩展为结构化规则，但不影响当前格式。
+
+### Windows shell 命令形态复杂
+
+风险：
+
+- `cmd`、PowerShell、别名、大小写和转义可能影响黑名单匹配。
+
+回退：
+
+- 匹配前做大小写归一化和空白归一化。
+- 覆盖常见 Windows 和 POSIX 高危模式。
+- 不承诺完整 shell 解析。
 
 ## 迁移策略
 
-1. 保留现有 `SYSTEM_PROMPT` 内容作为初始素材。
-2. 新增 Prompt 模块和渲染器。
-3. 将 `SYSTEM_PROMPT` 替换为由 PromptBuilder 生成的稳定系统提示。
-4. AgentRunner 在每轮调用 Provider 前构造 PromptContext。
-5. Provider 接收 PromptRenderResult，并按协议组装请求。
-6. 工具定义导出时接入描述增强。
-7. usage 事件接入 CacheUsageParser。
-8. TUI 仅消费简洁 usage/cache 摘要。
-9. 增加自动化测试和人工对比场景。
-
-## 人工对比场景
-
-1. 查项目入口：
-   - 请求：“帮我看看项目入口文件有什么。”
-   - 观察是否优先使用 `find_files` 和 `read_file`。
-
-2. 编辑前先读：
-   - 请求：“把某个文件中的一句话改掉。”
-   - 观察是否先读取目标文件，再执行 `edit_file`。
-
-3. Plan Mode 禁止写入：
-   - 输入 `/plan` 后请求修改方案。
-   - 观察是否只使用读类工具，且不写文件。
-
-4. 工具失败后恢复：
-   - 让模型读取不存在文件。
-   - 观察是否根据错误改用查找或解释失败。
-
-5. 缓存字段观测：
-   - 连续发起稳定前缀相同的两轮请求。
-   - 观察 usage 中 cache read 或 cached tokens 是否出现。
+1. 保留现有工具接口和 Provider 接口。
+2. 增加权限模块和默认权限管理器。
+3. 扩展 `ToolExecutor` 构造参数，默认保持可用。
+4. CLI 增加 `--permission-mode` 参数。
+5. TUI 增加权限确认输入流程。
+6. `.gitignore` 排除本地权限文件。
+7. README 补充权限配置示例和模式说明。
+8. 添加权限相关测试，再跑全量测试和端到端验收。

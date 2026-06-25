@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from monkeycode.messages import ToolCall
+from monkeycode.permissions import PermissionMode
 from monkeycode.tools.executor import ToolExecutor
 from monkeycode.tools.files import EditFileTool, ReadFileTool, WriteFileTool
 from monkeycode.tools.registry import ToolRegistry
@@ -13,7 +14,7 @@ def executor(tmp_path: Path) -> ToolExecutor:
     registry.register(ReadFileTool())
     registry.register(WriteFileTool())
     registry.register(EditFileTool())
-    return ToolExecutor(registry, workspace_root=tmp_path)
+    return ToolExecutor(registry, workspace_root=tmp_path, permission_mode=PermissionMode.ALLOW)
 
 
 def call(name: str, arguments_json: str) -> ToolCall:
