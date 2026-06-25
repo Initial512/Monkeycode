@@ -33,6 +33,9 @@ def test_permission_mode_argument_accepts_supported_modes() -> None:
     assert parser.parse_args(["--permission-mode", "strict"]).permission_mode == "strict"
     assert parser.parse_args(["--permission-mode", "default"]).permission_mode == "default"
     assert parser.parse_args(["--permission-mode", "allow"]).permission_mode == "allow"
+    assert parser.parse_args(["--permission-mode", "Default permissions"]).permission_mode == "default"
+    assert parser.parse_args(["--permission-mode", "Auto-review"]).permission_mode == "strict"
+    assert parser.parse_args(["--permission-mode", "Full access"]).permission_mode == "allow"
 
 
 def test_permission_mode_defaults_to_default() -> None:

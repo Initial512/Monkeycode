@@ -1,8 +1,8 @@
 # MonkeyCode
 
-MonkeyCode 是一个使用 Python 实现的终端 AI 编程助手，目标形态类似 Claude Code。启动后会进入交互式终端界面，调用配置中的 LLM 后端，并流式打印回复。
+MonkeyCode 是一个使用 Python 实现的终端 AI 编程助手，目标形态类似 Claude Code。启动后进入交互式终端界面，调用配置中的 LLM 后端，并流式打印回复。
 
-当前阶段支持多轮对话、Agent Loop、工具调用、Plan Mode、结构化系统提示和五层权限系统。
+当前阶段支持多轮对话、Agent Loop、工具调用、Plan Mode、结构化系统提示、五层权限系统和 MCP 工具接入。
 
 ## 安装
 
@@ -10,12 +10,11 @@ MonkeyCode 是一个使用 Python 实现的终端 AI 编程助手，目标形态
 python -m pip install -e ".[dev]"
 ```
 
-## 配置
+## LLM 配置
 
 复制 `configs/example.openai.yaml` 或 `configs/example.anthropic.yaml`，填入真实 `api_key`。
 
 核心字段：
-
 - `protocol`: `openai` 或 `anthropic`
 - `model`: 模型名称
 - `base_url`: API 地址
@@ -33,29 +32,47 @@ python -m monkeycode --config path\to\config.yaml
 monkeycode --config path\to\config.yaml
 ```
 
-权限模式可通过启动参数切换：
+权限档位可通过启动参数切换：
 
 ```powershell
-python -m monkeycode --permission-mode default
-python -m monkeycode --permission-mode strict
-python -m monkeycode --permission-mode allow
+python -m monkeycode --permission-mode "Default permissions"
+python -m monkeycode --permission-mode "Auto-review"
+python -m monkeycode --permission-mode "Full access"
 ```
 
-未传 `--permission-mode` 时默认使用 `default`。
+未传 `--permission-mode` 时默认使用 `Default permissions`。运行中也可以按 `Shift+Tab` 循环切换：
+- `Default permissions`
+- `Auto-review`
+- `Full access`
 
 退出命令：
-
 - `/exit`
 - `/quit`
 - `exit`
 - `quit`
+
+## 模式命令
+
+- `/plan`: 切换到计划模式，只允许读类工具。计划输出后会询问是否确认执行，输入 `y` 自动进入执行模式并继续，输入 `n` 保持计划模式。
+- `/default`: 切换回默认执行模式，允许完整工具集参与实际修改。
+- `/cancel`: 取消当前可取消的 Agent Loop 检查点。
+
+Plan Mode 允许：
+- `read_file`
+- `find_files`
+- `search_code`
+
+Plan Mode 拒绝：
+- `write_file`
+- `edit_file`
+- `run_command`
+- MCP 工具
 
 ## Agent Loop
 
 MonkeyCode 会执行模型请求的工具调用，再把结构化结果回灌给模型。只要模型继续请求工具，Agent Loop 就会继续推进；当模型输出最终文本且不再请求工具时，本轮任务结束。
 
 停止条件：
-
 - 模型输出最终回复
 - 达到 `max_iterations` 迭代上限
 - 用户取消
@@ -64,28 +81,9 @@ MonkeyCode 会执行模型请求的工具调用，再把结构化结果回灌给
 
 终端只展示关键进度，例如工具开始、完成、失败和最终回复，不打印完整内部 JSON、认证头或 API key。
 
-## 模式命令
-
-- `/plan`: 切换到计划模式，只允许读类工具，适合先分析项目并生成计划。
-- `/do`: 切换回执行模式，允许完整工具集参与实际修改。
-- `/cancel`: 取消当前可取消的 Agent Loop 检查点，让终端回到输入状态。
-
-计划模式下允许：
-
-- `read_file`
-- `find_files`
-- `search_code`
-
-计划模式下拒绝：
-
-- `write_file`
-- `edit_file`
-- `run_command`
-
-## 工具能力
+## 内置工具
 
 内置六个核心工具：
-
 - `read_file`: 读取工作区内文本文件。
 - `write_file`: 创建或覆盖工作区内文本文件。
 - `edit_file`: 按原文唯一匹配替换文件内容。
@@ -94,6 +92,42 @@ MonkeyCode 会执行模型请求的工具调用，再把结构化结果回灌给
 - `search_code`: 搜索工作区内文本文件内容，返回文件、行号和匹配行。
 
 所有文件和搜索工具都限制在当前工作区内。命令工具的 `cwd` 也固定为当前工作区，并带有超时控制。
+
+## MCP 工具
+
+MonkeyCode 启动时会自动读取 MCP 配置，把外部 MCP Server 暴露的 tools 注册到现有工具中心。配置文件不存在时会安静跳过，只使用内置工具。
+
+配置路径：
+- 用户级：`~/.monkeycode/mcp.yaml`
+- 项目级：`<workspace>/monkeycode.mcp.yaml`
+
+合并规则：先读取用户级，再读取项目级；同名 server 由项目级覆盖用户级。
+
+示例：
+
+```yaml
+mcp_servers:
+  filesystem:
+    transport: stdio
+    command: npx
+    args: ["-y", "@modelcontextprotocol/server-filesystem", "${PWD}"]
+    env:
+      TOKEN: "${TOKEN}"
+
+  docs:
+    transport: http
+    url: "https://example.com/mcp"
+    headers:
+      Authorization: "Bearer ${MCP_TOKEN}"
+```
+
+规则：
+- `transport: stdio` 需要 `command`，可选 `args` 和 `env`。
+- `transport: http` 需要 `url`，可选 `headers`。
+- `args`、`env`、`url`、`headers` 支持 `${VAR}` 环境变量展开。
+- 缺失环境变量会返回 `ConfigError`，不会静默替换为空。
+- MCP 工具注册名使用 `server__tool`，例如 `docs__search`。
+- MCP 工具在 v1 默认视为可能有副作用：不进入 Plan Mode、不并发执行，并受 `Default permissions`、`Auto-review`、`Full access` 权限档位约束。
 
 ## 权限系统
 
@@ -105,26 +139,23 @@ MonkeyCode 在真实工具执行前经过五层权限判断：
 4. 权限模式：决定没有规则命中时如何处理。
 5. 人在回路：需要确认时由 TUI 询问用户。
 
-黑名单和路径沙箱是硬边界，不能被配置规则、`allow` 权限模式或人工确认绕过。
+黑名单和路径沙箱是硬边界，不能被配置规则、`Full access` 权限档位或人工确认绕过。
 
-### 权限模式
+### 权限档位
 
-- `strict`: 读类工具默认允许，写文件和命令在无明确规则时需要人工确认。
-- `default`: 默认模式；读类工具默认允许，写文件和命令在无明确规则时需要人工确认。
-- `allow`: 没有规则命中时直接允许普通工具调用，但仍然遵守黑名单、路径沙箱和显式 `deny` 规则。
+- `Default permissions`: 默认档位；读类工具默认允许，写文件和命令在无明确规则时需要人工确认。
+- `Auto-review`: 审核档位；读类工具默认允许，写文件和命令在无明确规则时需要人工确认。
+- `Full access`: 放行档位；没有规则命中时直接允许普通工具调用，但仍遵守黑名单、路径沙箱和显式 `deny` 规则。
 
 非交互输入或 EOF 场景下，所有需要人工确认的操作默认拒绝。
 
 ### 权限配置路径
 
 规则按优先级从高到低加载：
-
 - 会话级临时规则：只存在内存中。
 - 本地级：`<workspace>/.monkeycode/permissions.local.yaml`
 - 项目级：`<workspace>/monkeycode.permissions.yaml`
 - 用户级：`~/.monkeycode/permissions.yaml`
-
-永久允许默认写入本地级 `.monkeycode/permissions.local.yaml`，该文件已加入 `.gitignore`。
 
 ### 规则格式
 
@@ -145,16 +176,15 @@ rules:
 
 - `y`: 本次允许，只影响当前工具调用。
 - `s`: 本会话允许，会写入内存规则，后续同目标调用不再询问。
-- `p`: 永久允许，写入 `<workspace>/.monkeycode/permissions.local.yaml`。
 - `n`: 拒绝，返回结构化工具失败结果，Agent Loop 可继续调整策略。
 
 ## 当前边界
 
 当前不支持：
-
 - 网络请求限制
 - 资源配额
 - 审计日志
 - 上下文压缩
 - Git 专用工具、浏览器工具、网络搜索工具或外部服务工具
 - 长期记忆、向量索引、RAG 或代码语义索引
+- MCP Resources、Prompts、Sampling、健康检查和自动重连

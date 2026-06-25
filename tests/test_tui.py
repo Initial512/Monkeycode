@@ -1,11 +1,16 @@
 from io import StringIO
 from io import BytesIO, TextIOWrapper
+import sys
+from types import SimpleNamespace
 
 import pytest
 
+import monkeycode.tui as tui
 from monkeycode.config import AppConfig, SecretValue
 from monkeycode.errors import AuthenticationError
 from monkeycode.messages import StreamEvent
+from monkeycode.permissions import PermissionMode
+from monkeycode.tools import create_default_executor
 from monkeycode.tui import render_startup_banner, run_chat_loop
 
 
@@ -42,6 +47,22 @@ class CacheProvider:
             type="usage",
             usage={"total_tokens": 10},
             cache_usage={"provider": "openai", "available": True, "cached_tokens": 4},
+        )
+        yield StreamEvent(type="text_delta", text="ok")
+        yield StreamEvent(type="done")
+
+
+class ModeCaptureProvider:
+    def __init__(self) -> None:
+        self.calls = []
+
+    def stream_chat(self, messages, tools=None, *, allow_tool_calls=True, prompt_payload=None):
+        self.calls.append(
+            {
+                "messages": list(messages),
+                "tool_names": [tool.name for tool in tools or []],
+                "dynamic_system_messages": list(prompt_payload.dynamic_system_messages),
+            }
         )
         yield StreamEvent(type="text_delta", text="ok")
         yield StreamEvent(type="done")
@@ -122,7 +143,7 @@ def test_mode_commands_are_printed_without_calling_provider() -> None:
     code = run_chat_loop(
         config(),
         provider,
-        stdin=StringIO("/plan\n/do\n/cancel\nquit\n"),
+        stdin=StringIO("/plan\n/default\n/cancel\nquit\n"),
         stdout=stdout,
     )
 
@@ -132,6 +153,145 @@ def test_mode_commands_are_printed_without_calling_provider() -> None:
     assert "[mode] plan" in output
     assert "[mode] execute" in output
     assert "[agent] cancelled" in output
+
+
+def test_plan_mode_confirmation_can_switch_back_to_execute_mode(tmp_path) -> None:
+    provider = ModeCaptureProvider()
+    stdout = StringIO()
+
+    code = run_chat_loop(
+        config(),
+        provider,
+        tool_executor=create_default_executor(tmp_path),
+        stdin=StringIO("/plan\ninspect\ny\nquit\n"),
+        stdout=stdout,
+    )
+
+    output = stdout.getvalue()
+    assert code == 0
+    assert "[mode] plan" in output
+    assert "You [plan | Default permissions] >" in output
+    assert "确认执行这个计划吗？[y/n] >" in output
+    assert "[mode] execute" in output
+    assert len(provider.calls) == 2
+    assert provider.calls[0]["tool_names"] == ["read_file", "find_files", "search_code"]
+    assert "write_file" in provider.calls[1]["tool_names"]
+    assert "run_command" in provider.calls[1]["tool_names"]
+    assert any("mode: plan" in message for message in provider.calls[0]["dynamic_system_messages"])
+    assert any("mode: execute" in message for message in provider.calls[1]["dynamic_system_messages"])
+    assert provider.calls[1]["messages"][-1].content == "用户已确认计划，请按刚才的计划执行。"
+
+
+def test_plan_mode_confirmation_no_keeps_plan_mode(tmp_path) -> None:
+    provider = ModeCaptureProvider()
+    stdout = StringIO()
+
+    code = run_chat_loop(
+        config(),
+        provider,
+        tool_executor=create_default_executor(tmp_path),
+        stdin=StringIO("/plan\ninspect\nn\nquit\n"),
+        stdout=stdout,
+    )
+
+    output = stdout.getvalue()
+    assert code == 0
+    assert len(provider.calls) == 1
+    assert "[plan] 未确认，保持计划模式" in output
+    assert "[mode] execute" not in output
+
+
+def test_shift_tab_cycles_permission_modes(tmp_path) -> None:
+    provider = FakeProvider()
+    executor = create_default_executor(tmp_path)
+    stdout = StringIO()
+
+    code = run_chat_loop(
+        config(),
+        provider,
+        tool_executor=executor,
+        stdin=StringIO("\x1b[Z\n\x1b[Z\n\x1b[Z\nquit\n"),
+        stdout=stdout,
+    )
+
+    output = stdout.getvalue()
+    assert code == 0
+    assert provider.calls == []
+    assert "[permissions] Auto-review" in output
+    assert "[permissions] Full access" in output
+    assert "[permissions] Default permissions" in output
+    assert "You [Default permissions] >" in output
+    assert executor.permission_manager.mode == PermissionMode.DEFAULT
+
+
+def test_tab_fallback_cycles_permission_modes(tmp_path) -> None:
+    provider = FakeProvider()
+    executor = create_default_executor(tmp_path)
+    stdout = StringIO()
+
+    code = run_chat_loop(
+        config(),
+        provider,
+        tool_executor=executor,
+        stdin=StringIO("\t\nquit\n"),
+        stdout=stdout,
+    )
+
+    output = stdout.getvalue()
+    assert code == 0
+    assert provider.calls == []
+    assert "[permissions] Auto-review" in output
+    assert executor.permission_manager.mode == PermissionMode.STRICT
+
+
+def test_windows_console_shift_tab_cycles_permission_without_enter(monkeypatch, tmp_path) -> None:
+    provider = FakeProvider()
+    executor = create_default_executor(tmp_path)
+    stdout = StringIO()
+    keys = iter(["\x00", "\x0f", "q", "u", "i", "t", "\r"])
+    monkeypatch.setitem(sys.modules, "msvcrt", SimpleNamespace(getwch=lambda: next(keys)))
+    monkeypatch.setattr(tui, "_should_use_console_reader", lambda stdin: True)
+
+    code = tui.run_chat_loop(
+        config(),
+        provider,
+        tool_executor=executor,
+        stdin=StringIO(),
+        stdout=stdout,
+    )
+
+    output = stdout.getvalue()
+    assert code == 0
+    assert provider.calls == []
+    assert "[permissions] Auto-review" in output
+    assert executor.permission_manager.mode == PermissionMode.STRICT
+
+
+def test_windows_console_vt_shift_tab_cycles_permission(monkeypatch, tmp_path) -> None:
+    provider = FakeProvider()
+    executor = create_default_executor(tmp_path)
+    stdout = StringIO()
+    keys = iter(["\x1b", "[", "Z", "q", "u", "i", "t", "\r"])
+    monkeypatch.setitem(
+        sys.modules,
+        "msvcrt",
+        SimpleNamespace(getwch=lambda: next(keys), kbhit=lambda: True),
+    )
+    monkeypatch.setattr(tui, "_should_use_console_reader", lambda stdin: True)
+
+    code = tui.run_chat_loop(
+        config(),
+        provider,
+        tool_executor=executor,
+        stdin=StringIO(),
+        stdout=stdout,
+    )
+
+    output = stdout.getvalue()
+    assert code == 0
+    assert provider.calls == []
+    assert "[permissions] Auto-review" in output
+    assert executor.permission_manager.mode == PermissionMode.STRICT
 
 
 def test_provider_error_does_not_add_failed_assistant_history() -> None:

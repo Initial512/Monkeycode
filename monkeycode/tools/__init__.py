@@ -30,6 +30,7 @@ def create_default_registry() -> ToolRegistry:
 def create_default_executor(
     workspace_root: str | Path,
     *,
+    registry: ToolRegistry | None = None,
     default_timeout_seconds: float = 10.0,
     max_output_chars: int = 12000,
     permission_mode: PermissionMode | str = "default",
@@ -49,7 +50,7 @@ def create_default_executor(
             else PermissionRuleStore.empty(root)
         )
     return ToolExecutor(
-        create_default_registry(),
+        registry or create_default_registry(),
         workspace_root=root,
         default_timeout_seconds=default_timeout_seconds,
         max_output_chars=max_output_chars,

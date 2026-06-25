@@ -194,10 +194,32 @@ def test_tui_permission_prompt_allows_once_and_writes_file(tmp_path: Path) -> No
     output = stdout.getvalue()
     assert code == 0
     assert "[permission] 需要确认工具调用" in output
+    assert "[p]" not in output
     assert "tool: write_file" in output
     assert "allowed.txt" in output
     assert "sk-secret" not in output
     assert (tmp_path / "allowed.txt").read_text(encoding="utf-8") == "ok"
+
+
+def test_tui_permission_prompt_p_is_not_permanent_allow(tmp_path: Path) -> None:
+    provider = DeniedWriteThenFinalProvider()
+    stdout = StringIO()
+
+    code = run_chat_loop(
+        config(),
+        provider,
+        tool_executor=create_default_executor(tmp_path),
+        stdin=StringIO("write file\np\nquit\n"),
+        stdout=stdout,
+    )
+
+    output = stdout.getvalue()
+    assert code == 0
+    assert "[p]" not in output
+    assert "permission denied by user or non-interactive input" in output
+    assert "denied cleanly" in output
+    assert not (tmp_path / "denied.txt").exists()
+    assert not (tmp_path / ".monkeycode" / "permissions.local.yaml").exists()
 
 
 def test_tui_eof_denies_unclear_sensitive_operation(tmp_path: Path) -> None:

@@ -6,10 +6,21 @@ from pathlib import Path
 
 from monkeycode.config import load_config
 from monkeycode.errors import MonkeyCodeError
+from monkeycode.mcp import McpToolManager, load_mcp_config
 from monkeycode.permissions import PermissionMode
 from monkeycode.providers.factory import create_provider
-from monkeycode.tools import create_default_executor
+from monkeycode.tools import create_default_executor, create_default_registry
 from monkeycode.tui import run_chat_loop
+
+PERMISSION_MODE_ALIASES = {
+    "default": PermissionMode.DEFAULT.value,
+    "default permissions": PermissionMode.DEFAULT.value,
+    "strict": PermissionMode.STRICT.value,
+    "auto-review": PermissionMode.STRICT.value,
+    "auto review": PermissionMode.STRICT.value,
+    "allow": PermissionMode.ALLOW.value,
+    "full access": PermissionMode.ALLOW.value,
+}
 
 
 def resolve_config_path(path: Path | None, *, cwd: Path | None = None) -> Path:
@@ -32,27 +43,47 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--permission-mode",
-        choices=[mode.value for mode in PermissionMode],
+        type=parse_permission_mode,
         default=PermissionMode.DEFAULT.value,
-        help="Permission mode for tool execution",
+        help="Permission mode: Default permissions, Auto-review, or Full access",
     )
     return parser
+
+
+def parse_permission_mode(value: str) -> str:
+    normalized = value.strip().lower().replace("_", " ")
+    if normalized in PERMISSION_MODE_ALIASES:
+        return PERMISSION_MODE_ALIASES[normalized]
+    raise argparse.ArgumentTypeError(
+        "permission mode must be Default permissions, Auto-review, or Full access"
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    tool_executor = None
 
     try:
+        workspace_root = Path.cwd()
         config = load_config(resolve_config_path(args.config))
         provider = create_provider(config)
+        registry = create_default_registry()
+        mcp_manager = McpToolManager(load_mcp_config(workspace_root), workspace_root)
+        mcp_manager.register_tools(registry)
         tool_executor = create_default_executor(
-            Path.cwd(),
+            workspace_root,
+            registry=registry,
             permission_mode=args.permission_mode,
             load_permission_rules=True,
         )
+        tool_executor.add_close_callback(mcp_manager.close)
     except MonkeyCodeError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
-    return run_chat_loop(config, provider, tool_executor=tool_executor)
+    try:
+        return run_chat_loop(config, provider, tool_executor=tool_executor)
+    finally:
+        if tool_executor is not None:
+            tool_executor.close()

@@ -12,9 +12,9 @@ MonkeyCode 是一个使用 Python 实现的终端 AI 编程助手，目标形态
 
 ## 测试
 
-开发完功能后，必须使用 tmux 做端到端测试：
+开发完功能后，必须端到端测试：
 
-1. 在 tmux 中启动 MonkeyCode。
+1. 启动 MonkeyCode。
 2. 输入一段真实的对话请求。
 3. 观察 MonkeyCode 是否正确调用工具、生成回复。
 4. 对照 checklist.md 逐项验收。

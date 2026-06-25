@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import random
 import sys
+import time
 from pathlib import Path
 from typing import TextIO
 
@@ -9,12 +10,22 @@ from monkeycode.agent import AgentRunner
 from monkeycode.config import AppConfig
 from monkeycode.events import AgentConfig, AgentEvent, AgentMode, CancellationToken
 from monkeycode.errors import MonkeyCodeError
-from monkeycode.permissions import HumanDecision, PermissionDecision, PermissionRequest
+from monkeycode.permissions import HumanDecision, PermissionDecision, PermissionMode, PermissionRequest
 from monkeycode.providers.base import ChatProvider
 from monkeycode.session import ChatSession
 from monkeycode.tools.executor import ToolExecutor
 
 EXIT_COMMANDS = {"/exit", "/quit", "exit", "quit"}
+PLAN_COMMANDS = {"/plan"}
+DEFAULT_COMMANDS = {"/default"}
+SHIFT_TAB_SEQUENCE = "\x1b[Z"
+PERMISSION_TOGGLE_SEQUENCES = {SHIFT_TAB_SEQUENCE, "\t"}
+PERMISSION_MODE_LABELS = {
+    PermissionMode.DEFAULT: "Default permissions",
+    PermissionMode.STRICT: "Auto-review",
+    PermissionMode.ALLOW: "Full access",
+}
+PERMISSION_MODE_CYCLE = (PermissionMode.DEFAULT, PermissionMode.STRICT, PermissionMode.ALLOW)
 POWERSHELL_MOJIBAKE_EXIT_COMMANDS = {"\u9518\u7e2cuit"}
 ORANGE = "\033[38;5;208m"
 DIM = "\033[2m"
@@ -109,7 +120,7 @@ class TuiPermissionPrompter:
         _write_text(self.stdout, f"mode: {request.mode.value}\n")
         _write_text(self.stdout, f"risk: {_risk_text(request)}\n")
         _write_text(self.stdout, f"reason: {decision.reason}\n")
-        _write_text(self.stdout, "[y] 本次允许 / [s] 本会话允许 / [p] 永久允许 / [n] 拒绝 > ")
+        _write_text(self.stdout, "[y] 本次允许 / [s] 本会话允许 / [n] 拒绝 > ")
         self.stdout.flush()
         choice = self.stdin.readline()
         if choice == "":
@@ -121,8 +132,6 @@ class TuiPermissionPrompter:
             return HumanDecision.ALLOW_ONCE
         if normalized in {"s", "session"}:
             return HumanDecision.ALLOW_SESSION
-        if normalized in {"p", "permanent"}:
-            return HumanDecision.ALLOW_PERMANENT
         return HumanDecision.DENY
 
 
@@ -152,39 +161,46 @@ def run_chat_loop(
     stdout.flush()
 
     while True:
-        _write_text(stdout, "You > ")
+        _write_text(stdout, _prompt_for_mode(mode, tool_executor))
         stdout.flush()
-        user_input = stdin.readline()
+        user_input = _read_user_input(stdin, stdout, mode, tool_executor)
         if user_input == "":
             _write_text(stdout, "\n")
             stdout.flush()
             return 0
 
-        content = user_input.lstrip("\ufeff").strip()
+        raw_content = user_input.lstrip("\ufeff").rstrip("\r\n")
+        if raw_content in PERMISSION_TOGGLE_SEQUENCES:
+            _write_permission_toggle(stdout, tool_executor)
+            continue
+
+        content = raw_content.strip()
         if content in POWERSHELL_MOJIBAKE_EXIT_COMMANDS:
             content = "quit"
         if not content:
             continue
-        if content in EXIT_COMMANDS:
+        command = content.lower()
+        if command in EXIT_COMMANDS:
             return 0
-        if content == "/plan":
+        if command in PLAN_COMMANDS:
             mode = AgentMode.PLAN
             _consume_event(AgentEvent(type="mode_changed", mode=mode), stdout)
             _write_text(stdout, "\n")
             stdout.flush()
             continue
-        if content == "/do":
+        if command in DEFAULT_COMMANDS:
             mode = AgentMode.EXECUTE
             _consume_event(AgentEvent(type="mode_changed", mode=mode), stdout)
             _write_text(stdout, "\n")
             stdout.flush()
             continue
-        if content == "/cancel":
+        if command == "/cancel":
             _consume_event(AgentEvent(type="cancelled", stop_reason="cancelled"), stdout)
             _write_text(stdout, "\n")
             stdout.flush()
             continue
 
+        stop_reason = None
         try:
             for event in agent.run_turn(
                 content,
@@ -192,6 +208,8 @@ def run_chat_loop(
                 mode=mode,
                 cancel_token=CancellationToken(),
             ):
+                if event.type == "done":
+                    stop_reason = event.stop_reason
                 _consume_event(event, stdout)
         except MonkeyCodeError as exc:
             _write_text(stdout, f"\nError: {exc}\n")
@@ -200,6 +218,30 @@ def run_chat_loop(
 
         _write_text(stdout, "\n")
         stdout.flush()
+
+        if mode == AgentMode.PLAN and stop_reason == "model_done":
+            if _confirm_plan(stdout, stdin):
+                mode = AgentMode.EXECUTE
+                _consume_event(AgentEvent(type="mode_changed", mode=mode), stdout)
+                _write_text(stdout, "\n")
+                stdout.flush()
+                try:
+                    for event in agent.run_turn(
+                        "用户已确认计划，请按刚才的计划执行。",
+                        session,
+                        mode=mode,
+                        cancel_token=CancellationToken(),
+                    ):
+                        _consume_event(event, stdout)
+                except MonkeyCodeError as exc:
+                    _write_text(stdout, f"\nError: {exc}\n")
+                    stdout.flush()
+                    continue
+                _write_text(stdout, "\n")
+                stdout.flush()
+            else:
+                _write_text(stdout, "[plan] 未确认，保持计划模式\n")
+                stdout.flush()
 
 
 def _consume_event(event: AgentEvent, stdout: TextIO) -> None:
@@ -242,6 +284,104 @@ def _consume_event(event: AgentEvent, stdout: TextIO) -> None:
         stdout.flush()
 
 
+def _read_user_input(
+    stdin: TextIO,
+    stdout: TextIO,
+    mode: AgentMode,
+    tool_executor: ToolExecutor | None,
+) -> str:
+    if _should_use_console_reader(stdin):
+        return _read_console_line(stdout, mode, tool_executor)
+    return stdin.readline()
+
+
+def _should_use_console_reader(stdin: TextIO) -> bool:
+    return sys.platform == "win32" and stdin is sys.stdin and stdin.isatty()
+
+
+def _read_console_line(
+    stdout: TextIO,
+    mode: AgentMode,
+    tool_executor: ToolExecutor | None,
+) -> str:
+    import msvcrt
+
+    buffer: list[str] = []
+    while True:
+        char = msvcrt.getwch()
+        if char in {"\x00", "\xe0"}:
+            key = msvcrt.getwch()
+            if key == "\x0f":
+                _handle_permission_toggle(stdout, mode, tool_executor, buffer)
+            continue
+        if char == "\t":
+            _handle_permission_toggle(stdout, mode, tool_executor, buffer)
+            continue
+        if char == "\x1b":
+            sequence = _read_console_escape_sequence(msvcrt, char)
+            if sequence == SHIFT_TAB_SEQUENCE:
+                _handle_permission_toggle(stdout, mode, tool_executor, buffer)
+                continue
+            buffer.append(sequence)
+            _write_text(stdout, sequence)
+            stdout.flush()
+            continue
+        if char in {"\r", "\n"}:
+            _write_text(stdout, "\n")
+            stdout.flush()
+            return "".join(buffer) + "\n"
+        if char in {"\b", "\x7f"}:
+            if buffer:
+                buffer.pop()
+                _write_text(stdout, "\b \b")
+                stdout.flush()
+            continue
+        if char == "\x03":
+            raise KeyboardInterrupt
+        if char == "\x1a":
+            return ""
+        buffer.append(char)
+        _write_text(stdout, char)
+        stdout.flush()
+
+
+def _read_console_escape_sequence(msvcrt_module, first: str) -> str:
+    sequence = first
+    deadline = time.monotonic() + 0.03
+    while time.monotonic() < deadline:
+        if msvcrt_module.kbhit():
+            sequence += msvcrt_module.getwch()
+            if sequence == SHIFT_TAB_SEQUENCE or len(sequence) >= len(SHIFT_TAB_SEQUENCE):
+                break
+            deadline = time.monotonic() + 0.03
+            continue
+        time.sleep(0.001)
+    return sequence
+
+
+def _handle_permission_toggle(
+    stdout: TextIO,
+    mode: AgentMode,
+    tool_executor: ToolExecutor | None,
+    buffer: list[str] | None = None,
+) -> None:
+    _write_text(stdout, "\n")
+    _write_permission_toggle(stdout, tool_executor)
+    _write_text(stdout, _prompt_for_mode(mode, tool_executor))
+    if buffer:
+        _write_text(stdout, "".join(buffer))
+    stdout.flush()
+
+
+def _write_permission_toggle(stdout: TextIO, tool_executor: ToolExecutor | None) -> None:
+    if tool_executor is None:
+        _write_text(stdout, "[permissions] tools are not enabled\n")
+    else:
+        label = _cycle_permission_mode(tool_executor)
+        _write_text(stdout, f"[permissions] {label}\n")
+    stdout.flush()
+
+
 def _cache_summary(cache_usage: object) -> str | None:
     if not isinstance(cache_usage, dict):
         return None
@@ -256,6 +396,40 @@ def _cache_summary(cache_usage: object) -> str | None:
     if cached is not None:
         return f"{provider} cached={cached}"
     return f"{provider} available"
+
+
+def _prompt_for_mode(mode: AgentMode, tool_executor: ToolExecutor | None = None) -> str:
+    permission_label = ""
+    if tool_executor is not None:
+        permission_label = f" | {_permission_mode_label(tool_executor.permission_manager.mode)}"
+    if mode == AgentMode.PLAN:
+        return f"You [plan{permission_label}] > "
+    if permission_label:
+        return f"You [{permission_label.removeprefix(' | ')}] > "
+    return "You > "
+
+
+def _cycle_permission_mode(tool_executor: ToolExecutor) -> str:
+    current = PermissionMode(tool_executor.permission_manager.mode)
+    index = PERMISSION_MODE_CYCLE.index(current)
+    next_mode = PERMISSION_MODE_CYCLE[(index + 1) % len(PERMISSION_MODE_CYCLE)]
+    tool_executor.permission_manager.mode = next_mode
+    return _permission_mode_label(next_mode)
+
+
+def _permission_mode_label(mode: PermissionMode | str) -> str:
+    return PERMISSION_MODE_LABELS[PermissionMode(mode)]
+
+
+def _confirm_plan(stdout: TextIO, stdin: TextIO) -> bool:
+    _write_text(stdout, "确认执行这个计划吗？[y/n] > ")
+    stdout.flush()
+    answer = stdin.readline()
+    if answer == "":
+        _write_text(stdout, "\n")
+        stdout.flush()
+        return False
+    return answer.strip().lower() in {"y", "yes"}
 
 
 def _compact(text: str, *, limit: int = 160) -> str:

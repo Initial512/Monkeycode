@@ -36,6 +36,18 @@ class ToolExecutor:
             rule_store=permission_rule_store or PermissionRuleStore.empty(self.context.workspace_root),
             prompter=permission_prompter,
         )
+        self._close_callbacks: list[Any] = []
+
+    def add_close_callback(self, callback: Any) -> None:
+        self._close_callbacks.append(callback)
+
+    def close(self) -> None:
+        while self._close_callbacks:
+            callback = self._close_callbacks.pop()
+            try:
+                callback()
+            except Exception:
+                continue
 
     def execute(self, tool_call: ToolCall) -> ToolResult:
         tool = self.registry.get(tool_call.name)
