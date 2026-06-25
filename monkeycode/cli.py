@@ -7,6 +7,7 @@ from pathlib import Path
 from monkeycode.config import load_config
 from monkeycode.errors import MonkeyCodeError
 from monkeycode.providers.factory import create_provider
+from monkeycode.tools import create_default_executor
 from monkeycode.tui import run_chat_loop
 
 
@@ -38,8 +39,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         config = load_config(resolve_config_path(args.config))
         provider = create_provider(config)
+        tool_executor = create_default_executor(Path.cwd())
     except MonkeyCodeError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
-    return run_chat_loop(config, provider)
+    return run_chat_loop(config, provider, tool_executor=tool_executor)

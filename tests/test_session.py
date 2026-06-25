@@ -1,4 +1,4 @@
-from monkeycode.messages import ChatMessage
+from monkeycode.messages import ChatMessage, ToolCall
 from monkeycode.session import ChatSession
 
 
@@ -40,3 +40,21 @@ def test_user_message_replaces_invalid_surrogate_characters() -> None:
     session.add_user_message("hello \udc80")
 
     assert session.messages == [ChatMessage(role="user", content="hello ?")]
+
+
+def test_records_tool_call_and_tool_result() -> None:
+    session = ChatSession()
+    tool_call = ToolCall(
+        id="call_1",
+        name="read_file",
+        arguments_json='{"path":"README.md"}',
+        arguments={"path": "README.md"},
+        provider="test",
+    )
+
+    session.add_assistant_tool_call(tool_call)
+    session.add_tool_result("call_1", '{"success":true}')
+
+    assert session.messages[0].tool_calls == [tool_call]
+    assert session.messages[1].role == "tool"
+    assert session.messages[1].tool_call_id == "call_1"

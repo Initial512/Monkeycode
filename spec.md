@@ -1,64 +1,95 @@
-让 AI 开口说话 Spec​
-​
-​
-交付统一的 `LLMClient` ABC（异步流式接口）和两个内置实现（`AnthropicClient`、`OpenAIClient`），加上 `ConversationManager` 两层消息模型（内部带 thinking / tool use / tool result 的 `Message` dataclass，序列化到具体 Provider 的请求体）。上层（Agent Loop、TUI 装配点、SubAgent、Compact、Skill）拿一个 `LLMClient` 就能跑，不再触碰 SSE 细节。​
-​
-## 3. 功能需求​
-​
-- F1: `LLMClient` 是 `ABC`，暴露唯一 `async def stream(conversation, system, tools) -> AsyncIterator[StreamEvent]` 抽象方法，外加 `set_max_output_tokens(tokens)` 非抽象基类方法。​
-- F2: 客户端工厂 `create_client(config: ProviderConfig)` 按 `config.protocol ∈ {anthropic, openai}` 路由到 `AnthropicClient` / `OpenAIClient`，未知 protocol 抛 `ValueError("Unknown protocol: ...")`。​
-- F3: 流式事件由 `Monkeycode/tools/base.py` 集中定义，覆盖五类信号：`TextDelta`、`ThinkingDelta` / `ThinkingComplete`（含签名）、`ToolCallStart` / `ToolCallDelta` / `ToolCallComplete`、`StreamEnd`（含 stop reason 与 input/output tokens）。所有事件以 dataclass + `StreamEvent` Union 类型收口，供 `isinstance` 分发。​
-- F4: `AnthropicClient` 基于 `anthropic.AsyncAnthropic` SDK，支持 Extended Thinking 两种模式：`_supports_adaptive_thinking(model)` 命中（claude-opus/sonnet-4- 且 minor ≥ 6）时走 adaptive（`type: enabled` + `budget_tokens: 0`），否则回退到固定 budget（`max_output_tokens - 1`，最小 1024）。模型版本能力判断在客户端内部完成。​
-- F5: `OpenAIClient` 基于 OpenAI `responses.create(stream=True)` Responses API（非 Chat Completions），覆盖 `response.output_text.delta`、`response.output_item.added`（function_call）、`response.function_call_arguments.delta/done`、`response.completed` 五类 SDK 事件。​
-- F6: 两个客户端的 `stream()` 是 async generator，通过 `async for event in stream` 逐事件 `yield` `StreamEvent` 到调用方；取消由 `asyncio` 协作式 cancel（上层 `agent_task.cancel()` 即可终止）。​
-- F7: 错误分类有 4 类：`LLMError`（基类）、`AuthenticationError`、`RateLimitError(retry_after)`、`NetworkError`。各客户端在 `except` 分支把 SDK 异常归类到这 4 类之一，`raise ... from e` 保留异常链；上层只面对统一错误。​
-- F8: `Message` dataclass 支持完整字段：`role` / `content` / `thinking_blocks` / `tool_uses` / `tool_results`，每个 block 用独立 dataclass（`ThinkingBlock` / `ToolUseBlock` / `ToolResultBlock`）。​
-- F9: `ConversationManager` 提供 `add_user_message` / `add_assistant_message` / `add_tool_results_message` 等写入方法；`get_messages` 返回 list 浅拷贝；`serialize(protocol)` 分发到 `_serialize_anthropic` / `_serialize_openai`，序列化时不丢字段（thinking signature、tool input、tool_result is_error 都要原样回到下一轮请求）。​
-- F10: `ConversationManager.add_system_reminder(content)` 把内容包成 `<system-reminder>\n{content}\n</system-reminder>` 作为 user 消息追加；`_serialize_anthropic` 在序列化时把连续 user reminder 合并进上一条 user 消息（避免 user/assistant 不交替）。​
-- F11: `ConversationManager.inject_environment(context)` 与 `inject_long_term_memory(instructions, memories)` 提供幂等的 head-insert：用 `env_injected` / `ltm_injected` 标志位避免重复注入，供 ch04 Agent Loop 启动与 ch08 Compact 后重注入。​
-- F12: 模型短名映射在 `Monkeycode/tools/agent_tool.py::_create_client_for_model` 内联实现：`{"haiku", "sonnet", "opus"}` → 具体模型 ID，配合父 Agent 的 `ProviderConfig` 复制出子 client，供 ch13 SubAgent 切模型。​
-​
-## 4. 非功能需求​
-​
-- N1: `stream()` 是 native async generator，事件经 `yield` 直接驱动上层 `async for`，无中间 `asyncio.Queue`，调度成本最小。​
-- N2: 上层 cancel（如 TUI ctrl+c）走 `asyncio.CancelledError`，必须在当前事件循环 tick 内退出 `stream()` 协程；SDK 的 `async with messages.stream(...)` 上下文负责连接清理。​
-- N3: 序列化层不丢字段：thinking signature / tool input dict / tool_result `is_error` 全部往返保留；assistant 消息有 thinking 或 tool_use 时强制走 list-of-blocks 路径。​
-- N4: `ConversationManager` 不加锁——单消费者模型，调用方（Agent Loop）负责串行化追加。​
-- N5: `ProviderConfig.get_max_output_tokens()` 在 `thinking=True` 时默认 64000，否则 8192；`set_max_output_tokens(tokens)` 允许 ch04 在 `stop_reason == max_tokens` 时升档到 `MAX_TOKENS_CEILING`。​
-​
-## 5. 设计概要​
-​
-- 核心数据结构:​
-- `LLMClient` ABC（含 `stream` + `set_max_output_tokens`）​
-- `StreamEvent` Union（7 个事件 dataclass + `StreamEnd`）​
-- 4 类错误类型（`LLMError` / `AuthenticationError` / `RateLimitError` / `NetworkError`）​
-- `Message` / `ToolUseBlock` / `ToolResultBlock` / `ThinkingBlock` dataclass​
-- `ConversationManager` dataclass（私有 history list + `env_injected` / `ltm_injected` 标志）​
-- 主流程（每轮 LLM 请求）:​
-1. Agent Loop 调 `self.client.stream(conversation, system, tools)` 得到 `AsyncIterator[StreamEvent]`​
-2. 客户端 `conversation.serialize(protocol)` 序列化历史为 SDK 入参​
-3. `AnthropicClient` 用 `async with self._client.messages.stream(**kwargs) as stream: async for event in stream` 拉流；`OpenAIClient` 用 `await self._client.responses.create(...)` 拿到 `response_stream`，然后 `async for event in response_stream`​
-4. 按 SDK 事件类型 `yield` 对应 `StreamEvent` dataclass​
-5. 流结束 yield `StreamEnd(stop_reason, input_tokens, output_tokens)`；异常经 `except SDK.XXX` 分支转成 4 类错误后 `raise ... from e`，由上层 `try/except LLMError` 捕获​
-- 调用链（模块层级）:​
-- TUI 装配 → `create_client(provider)` → 赋给 `MonkeyCodeApp.client` → 传给 `Agent(client=...)`​
-- Agent Loop → `client.stream(...)` → `StreamCollector.consume(stream)` → `LLMResponse` → 写回 `ConversationManager`​
-- SubAgent（`AgentTool._create_client_for_model`）/ Skill Fork（`SkillExecutor`）复用同一 `LLMClient` 接口​
-- 与其他模块的交互:​
-- 依赖 `Monkeycode/config.py`（`ProviderConfig`、`resolve_api_key`、`get_max_output_tokens`）​
-- 被 `Monkeycode/agent.py`、`Monkeycode/app.py`、`Monkeycode/tools/agent_tool.py`、`Monkeycode/skills/executor.py` 直接调用​
-- 与 `Monkeycode/tools/` 解耦：`stream` 只接 `list[dict[str, Any]]` schema，工具注册中心由 `ToolRegistry` 提供​
-​
-## 6. Out of Scope​
-​
-- 多模态输入（image / PDF）请求体构造：`Message.content` 当前仅 `str`，未来章节再扩​
-- SDK 静默阻塞的空闲超时兜底：Python 当前依赖 asyncio cancel + SDK 自身超时，不在客户端做 idle watchdog​
-- `ContextTooLongError` 与 `context_length_exceeded` 关键字归类：Python 当前在 413 / 400 时只回 `LLMError(status_code, message)`，由上层 Compact 流程兜底​
-- OpenAI Responses API 的 reasoning summary / encrypted_content：Python 端暂未实现 reasoning 事件还原，OpenAI 路径无 thinking​
-- 自动重试与指数退避：rate limit 的重试在 ch04 Agent Loop 处理，不在 ch02 范围​
-- Provider 抽象细分（Bedrock / Vertex / Azure-OpenAI）：当前只支持原生 Anthropic 与原生 OpenAI Responses​
-- 模型短名解析的独立模块化：当前内联在 `agent_tool.py::_create_client_for_model`，未来抽出 `model_resolver.py`​
-​
-## 7. 完成定义​
-​
-见 [checklist.md](checklist.md)，所有条目勾上即完成。
+# MonkeyCode 结构化系统提示与缓存阶段需求说明
+
+## 背景
+
+MonkeyCode 已经具备交互式 TUI、Provider 抽象、流式输出、工具系统和 Agent Loop。当前全局提示仍然接近一段扁平文本，难以维护优先级，也不利于把稳定指令和动态上下文分开处理。
+
+本阶段要把全局提示升级为结构化系统提示：稳定指令可复用、可缓存，环境信息和会话状态按轮次动态注入。这样可以让模型更稳定地遵守工具规则、代码规范和安全边界，同时为后续项目指令、Skill、长期记忆和 MCP 接入留下位置。
+
+用户描述中出现的 “MewCode” 本阶段按当前项目 “MonkeyCode” 理解，不做项目更名。
+
+## 目标
+
+1. MonkeyCode 能按职责组织系统提示，而不是依赖一段难维护的全局字符串。
+2. 系统提示按固定优先级拼装，使身份、约束、任务模式、动作执行、工具使用、语气风格和文本输出规则清晰分层。
+3. 稳定内容和变化内容分离，稳定内容可进入 Provider 支持的缓存路径，动态内容按消息或系统级补充消息注入。
+4. 工具描述和全局指令同时强化关键操作规则，提高模型对工具使用约定的遵守率。
+5. 运行时补充指令使用特殊标签形式注入，避免被模型当作用户自然语言问题回答。
+6. 会话级开关类指令按轮次控制注入频率，避免每轮重复塞入完整长指令。
+7. 系统能解析 API usage 中的缓存命中信息，用于验证缓存策略是否实际生效。
+8. 系统保留现有 Agent Loop、Plan Mode、Provider、工具执行和 TUI 行为，不因提示重构发生回归。
+
+## 功能需求
+
+1. 系统必须把全局提示拆成固定模块，至少包括身份、系统约束、任务模式、动作执行、工具使用、语气风格、文本输出七类职责。
+2. 固定模块必须按优先级从前到后拼装，模块之间使用空行分隔，拼装结果对同一配置保持稳定。
+3. 系统必须在固定模块之后预留可选模块位置，包括自定义指令、已激活 Skill、长期记忆。
+4. 本阶段必须实现可选模块的结构和拼装入口，但不加载真实项目指令文件、不接入自动记忆、不接入真实 MCP。
+5. 系统必须把环境信息作为动态内容追加到提示末尾或系统级补充消息中，而不是混入稳定缓存内容。
+6. 环境信息至少应能表达当前工作目录、系统平台、当前日期、可用工具摘要、当前运行模式和必要的会话状态。
+7. 系统必须区分稳定内容和变化内容，稳定的全局指令与工具描述应优先放在可缓存位置，变化的环境信息、模式补充和对话历史应放在动态位置。
+8. 对支持显式缓存控制的 Provider，系统应能把稳定系统提示和工具描述标记为可缓存内容。
+9. 对只支持自动缓存或兼容接口不暴露显式缓存控制的 Provider，系统应保持稳定前缀顺序，以提高自动缓存命中概率。
+10. 工具描述中必须强化关键规则，例如优先使用专用工具、编辑前先读取目标文件、修改文件必须走唯一原文匹配、命令失败后根据结构化错误调整。
+11. 全局系统提示中也必须强化同一类关键规则，但应只描述跨工具通用原则，避免把全部工具细节塞进全局提示。
+12. 系统必须支持一种带特殊标签的补充指令消息，用于运行时注入环境信息、模式限制、临时系统提醒或安全边界。
+13. 补充指令消息必须被模型理解为系统级上下文，而不是用户输入；模型不应直接回答补充指令本身。
+14. 补充指令消息不得污染稳定缓存前缀，动态变化时不应导致稳定系统提示和工具描述失去缓存价值。
+15. Plan Mode 等会话级开关必须支持按轮次注入指令：进入模式首轮注入完整规则，间隔若干轮重复完整或中等长度规则，其余轮次只注入精简提醒。
+16. 系统必须能根据当前模式注入不同补充指令，例如计划模式禁止副作用工具、执行模式允许完整工具集。
+17. 注入频率必须可配置，并有明确默认值，避免每轮都重复长模式说明。
+18. Provider 请求构造必须保留稳定内容在前、动态内容在后的顺序。
+19. 系统必须从 Provider 返回的 usage 信息中提取缓存相关字段，并以统一结构记录或事件输出。
+20. OpenAI 兼容 Provider 的缓存命中验证必须至少识别 `cached_tokens` 类字段。
+21. Anthropic Provider 的缓存命中验证必须至少识别 cache creation 和 cache read 相关字段。
+22. 当 Provider 不返回缓存字段时，系统不应失败，应记录为未知或不可用。
+23. TUI 输出可以显示简洁缓存状态或调试摘要，但不得打印完整系统提示、API key、认证头或敏感配置。
+24. 系统必须提供可测试的系统提示渲染结果，使测试能断言模块顺序、动态内容位置和缓存标记策略。
+25. 系统必须保留当前纯聊天、多轮工具调用、Plan Mode 和工具执行能力。
+26. 本阶段必须准备一组典型人工对比场景，用于观察新系统提示是否提升工具选择、编辑前读取、Plan Mode 遵守和错误恢复表现。
+
+## 非功能需求
+
+1. 系统提示拼装逻辑应与 TUI 展示解耦，便于 Provider、AgentRunner 和测试复用。
+2. 稳定模块内容应尽量确定，避免把时间、路径、当前模式、用户本轮请求等动态信息写进缓存前缀。
+3. 模块顺序应可被自动化测试验证，防止后续修改无意破坏优先级。
+4. 补充指令标签应稳定、明显、不容易与用户普通输入冲突。
+5. 缓存命中解析应兼容不同 Provider 字段缺失或字段名差异，不应导致请求流程失败。
+6. 错误和调试输出不得泄露 API key、认证头、完整请求体或完整系统提示。
+7. 新提示不得显著增加普通短请求的噪音输出，TUI 仍应保持简洁。
+8. 自动化测试必须覆盖提示拼装、动态注入、缓存字段解析、模式注入频率和现有 Agent 行为回归。
+
+## 边界和不做的事情
+
+1. 本阶段不加载真实项目级指令文件，例如 `AGENTS.md`、`.mewcode` 或用户自定义目录。
+2. 本阶段不实现自动记忆、长期记忆检索、向量索引或 RAG。
+3. 本阶段不接入真实 MCP 工具，也不实现 MCP 工具描述同步。
+4. 本阶段不做自动化评估系统，只准备人工对比场景和可执行检查清单。
+5. 本阶段不改变工具执行权限系统，不新增交互式审批。
+6. 本阶段不要求把完整隐藏思考内容展示给用户。
+7. 本阶段不改变配置文件的四个核心 LLM 字段语义。
+8. 本阶段不强制所有 Provider 都支持显式缓存；不支持时使用稳定前缀策略作为降级方案。
+9. 本阶段不做项目更名，继续使用 MonkeyCode 命名。
+
+## 验收标准
+
+1. 系统提示能按身份、系统约束、任务模式、动作执行、工具使用、语气风格、文本输出、环境信息的顺序渲染。
+2. 自定义指令、已激活 Skill、长期记忆这些可选模块能在固定模块之后被拼装，未启用时不产生空洞或占位噪音。
+3. 两次相同稳定配置下渲染出的稳定提示前缀完全一致。
+4. 工作目录、日期、平台、当前模式等动态信息变化时，不改变稳定提示前缀。
+5. Provider 请求中稳定系统提示和工具描述位于动态环境信息与对话历史之前。
+6. 支持显式缓存控制的 Provider 请求中，稳定系统提示或工具描述能被标记为可缓存。
+7. 不支持显式缓存控制的 Provider 请求仍保持稳定前缀顺序，不因此报错。
+8. 工具描述中能看到关键规则强化，例如优先专用工具、编辑前先读、唯一原文匹配、根据错误重试。
+9. 全局提示中能看到跨工具通用规则强化，但没有替代每个工具自己的参数说明。
+10. 运行时补充指令使用特殊标签形式注入，模型不会把补充指令当成用户问题直接回答。
+11. `/plan` 后首轮注入完整计划模式规则，后续轮次按配置进行重复或精简注入。
+12. `/do` 后执行模式规则生效，完整工具集可用。
+13. 缓存 usage 解析能识别 OpenAI 兼容 Provider 的 `cached_tokens`。
+14. 缓存 usage 解析能识别 Anthropic Provider 的 cache creation 和 cache read token 字段。
+15. Provider 不返回缓存字段时，Agent Loop 仍正常完成，并把缓存状态记录为不可用或未知。
+16. TUI 不打印完整系统提示、API key、认证头或完整请求体。
+17. 现有 `python -m pytest` 测试套件通过。
+18. 新增测试覆盖提示模块顺序、稳定/动态分离、特殊标签注入、模式注入频率、缓存字段解析。
+19. 人工对比场景覆盖：查项目入口、编辑文件前先读、Plan Mode 禁止写入、工具失败后恢复、缓存命中统计展示。
+20. 开发完成后按 `checklist.md` 逐项验收；如果当前环境没有 `tmux`，必须记录阻塞原因，并用可复现的 PowerShell 替代端到端测试补充验证。

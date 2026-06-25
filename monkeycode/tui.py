@@ -1,15 +1,17 @@
 from __future__ import annotations
 
-import sys
 import random
+import sys
 from pathlib import Path
 from typing import TextIO
 
+from monkeycode.agent import AgentRunner
 from monkeycode.config import AppConfig
+from monkeycode.events import AgentConfig, AgentEvent, AgentMode, CancellationToken
 from monkeycode.errors import MonkeyCodeError
-from monkeycode.messages import StreamEvent
 from monkeycode.providers.base import ChatProvider
 from monkeycode.session import ChatSession
+from monkeycode.tools.executor import ToolExecutor
 
 EXIT_COMMANDS = {"/exit", "/quit", "exit", "quit"}
 POWERSHELL_MOJIBAKE_EXIT_COMMANDS = {"\u9518\u7e2cuit"}
@@ -32,11 +34,6 @@ def _visible_len(text: str) -> int:
             continue
         length += 1
     return length
-
-
-def _panel_line(content: str, width: int) -> str:
-    padding = max(0, width - 2 - _visible_len(content))
-    return f"|{content}{' ' * padding}|"
 
 
 def _center(content: str, width: int) -> str:
@@ -103,10 +100,22 @@ def run_chat_loop(
     config: AppConfig,
     provider: ChatProvider,
     *,
+    tool_executor: ToolExecutor | None = None,
     stdin: TextIO = sys.stdin,
     stdout: TextIO = sys.stdout,
 ) -> int:
     session = ChatSession()
+    mode = AgentMode.EXECUTE
+    agent = AgentRunner(
+        provider,
+        tool_executor=tool_executor,
+        config=AgentConfig(
+            default_tool_timeout_seconds=(
+                tool_executor.context.default_timeout_seconds if tool_executor else 10.0
+            ),
+            max_output_chars=(tool_executor.context.max_output_chars if tool_executor else 12000),
+        ),
+    )
     _write_text(stdout, render_startup_banner(config))
     stdout.flush()
 
@@ -126,15 +135,32 @@ def run_chat_loop(
             continue
         if content in EXIT_COMMANDS:
             return 0
+        if content == "/plan":
+            mode = AgentMode.PLAN
+            _consume_event(AgentEvent(type="mode_changed", mode=mode), stdout)
+            _write_text(stdout, "\n")
+            stdout.flush()
+            continue
+        if content == "/do":
+            mode = AgentMode.EXECUTE
+            _consume_event(AgentEvent(type="mode_changed", mode=mode), stdout)
+            _write_text(stdout, "\n")
+            stdout.flush()
+            continue
+        if content == "/cancel":
+            _consume_event(AgentEvent(type="cancelled", stop_reason="cancelled"), stdout)
+            _write_text(stdout, "\n")
+            stdout.flush()
+            continue
 
-        session.add_user_message(content)
-        assistant_parts: list[str] = []
         try:
-            for event in provider.stream_chat(session.messages):
-                if isinstance(event, StreamEvent) and event.type == "text_delta" and event.text:
-                    assistant_parts.append(event.text)
-                    _write_text(stdout, event.text)
-                    stdout.flush()
+            for event in agent.run_turn(
+                content,
+                session,
+                mode=mode,
+                cancel_token=CancellationToken(),
+            ):
+                _consume_event(event, stdout)
         except MonkeyCodeError as exc:
             _write_text(stdout, f"\nError: {exc}\n")
             stdout.flush()
@@ -142,4 +168,59 @@ def run_chat_loop(
 
         _write_text(stdout, "\n")
         stdout.flush()
-        session.add_assistant_message("".join(assistant_parts))
+
+
+def _consume_event(event: AgentEvent, stdout: TextIO) -> None:
+    if event.type == "text_delta" and event.text:
+        _write_text(stdout, event.text)
+        stdout.flush()
+        return
+    if event.type == "tool_call_started" and event.tool_call:
+        _write_text(stdout, f"\n[tool] {event.tool_call.name} running...\n")
+        stdout.flush()
+        return
+    if event.type == "tool_result" and event.tool_call and event.tool_result:
+        status = "done" if event.tool_result.success else "failed"
+        _write_text(stdout, f"[tool] {event.tool_call.name} {status}\n")
+        if not event.tool_result.success and event.tool_result.error_message:
+            _write_text(stdout, f"{event.tool_result.error_message}\n")
+        stdout.flush()
+        return
+    if event.type == "mode_changed" and event.mode:
+        label = "plan" if event.mode == AgentMode.PLAN else "execute"
+        _write_text(stdout, f"[mode] {label}\n")
+        stdout.flush()
+        return
+    if event.type == "cancelled":
+        _write_text(stdout, "[agent] cancelled\n")
+        stdout.flush()
+        return
+    if event.type == "usage":
+        cache_summary = _cache_summary(event.metadata.get("cache_usage"))
+        if cache_summary:
+            _write_text(stdout, f"\n[cache] {cache_summary}\n")
+            stdout.flush()
+        return
+    if event.type == "error":
+        _write_text(stdout, f"\nError: {event.error_message or event.error_type}\n")
+        stdout.flush()
+        return
+    if event.type == "done" and event.stop_reason == "max_iterations":
+        _write_text(stdout, "\n[agent] reached max iterations\n")
+        stdout.flush()
+
+
+def _cache_summary(cache_usage: object) -> str | None:
+    if not isinstance(cache_usage, dict):
+        return None
+    if not cache_usage.get("available"):
+        return None
+    provider = cache_usage.get("provider") or "provider"
+    read = cache_usage.get("cache_read_tokens")
+    creation = cache_usage.get("cache_creation_tokens")
+    cached = cache_usage.get("cached_tokens")
+    if creation is not None:
+        return f"{provider} read={read or 0} created={creation}"
+    if cached is not None:
+        return f"{provider} cached={cached}"
+    return f"{provider} available"

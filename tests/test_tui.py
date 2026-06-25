@@ -36,6 +36,17 @@ class EmojiProvider:
         yield StreamEvent(type="done")
 
 
+class CacheProvider:
+    def stream_chat(self, messages, *, prompt_payload=None):
+        yield StreamEvent(
+            type="usage",
+            usage={"total_tokens": 10},
+            cache_usage={"provider": "openai", "available": True, "cached_tokens": 4},
+        )
+        yield StreamEvent(type="text_delta", text="ok")
+        yield StreamEvent(type="done")
+
+
 def config() -> AppConfig:
     return AppConfig(
         protocol="openai",
@@ -104,6 +115,25 @@ def test_exit_command_ignores_powershell_mojibake_bom() -> None:
     assert provider.calls == []
 
 
+def test_mode_commands_are_printed_without_calling_provider() -> None:
+    provider = FakeProvider()
+    stdout = StringIO()
+
+    code = run_chat_loop(
+        config(),
+        provider,
+        stdin=StringIO("/plan\n/do\n/cancel\nquit\n"),
+        stdout=stdout,
+    )
+
+    output = stdout.getvalue()
+    assert code == 0
+    assert provider.calls == []
+    assert "[mode] plan" in output
+    assert "[mode] execute" in output
+    assert "[agent] cancelled" in output
+
+
 def test_provider_error_does_not_add_failed_assistant_history() -> None:
     provider = FailingProvider()
     stdin = StringIO("hi\n/exit\n")
@@ -128,3 +158,17 @@ def test_non_gbk_model_output_does_not_crash_windows_stdout() -> None:
     )
 
     assert code == 0
+
+
+def test_prints_cache_summary_when_provider_reports_cache_usage() -> None:
+    stdout = StringIO()
+
+    code = run_chat_loop(
+        config(),
+        CacheProvider(),
+        stdin=StringIO("hi\nquit\n"),
+        stdout=stdout,
+    )
+
+    assert code == 0
+    assert "[cache] openai cached=4" in stdout.getvalue()

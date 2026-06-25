@@ -1,0 +1,401 @@
+from __future__ import annotations
+
+import inspect
+import json
+import re
+from collections.abc import Iterator
+from dataclasses import replace
+from pathlib import Path
+
+from monkeycode.errors import MonkeyCodeError
+from monkeycode.events import AgentConfig, AgentEvent, AgentMode, CancellationToken
+from monkeycode.messages import ToolCall
+from monkeycode.prompting import ModeInjectionState, PromptBuilder, PromptContext, ProviderPromptPayload, to_provider_prompt_payload
+from monkeycode.providers.base import ChatProvider
+from monkeycode.session import ChatSession
+from monkeycode.streaming import StreamCollector
+from monkeycode.tool_scheduler import ToolScheduler
+from monkeycode.tools.base import ToolResult
+from monkeycode.tools.executor import ToolExecutor
+
+
+PLAN_TOOL_NAMES = {"read_file", "find_files", "search_code"}
+
+
+class AgentRunner:
+    def __init__(
+        self,
+        provider: ChatProvider,
+        *,
+        tool_executor: ToolExecutor | None = None,
+        config: AgentConfig | None = None,
+        prompt_builder: PromptBuilder | None = None,
+    ) -> None:
+        self.provider = provider
+        self.tool_executor = tool_executor
+        self.config = config or AgentConfig()
+        self.prompt_builder = prompt_builder or PromptBuilder()
+        self._mode_injection_state = ModeInjectionState()
+        self._turn_counter = 0
+
+    def run_turn(
+        self,
+        user_input: str,
+        session: ChatSession,
+        *,
+        mode: AgentMode = AgentMode.EXECUTE,
+        cancel_token: CancellationToken | None = None,
+        turn_index: int = 0,
+    ) -> Iterator[AgentEvent]:
+        token = cancel_token or CancellationToken()
+        effective_turn_index = turn_index
+        if effective_turn_index == 0:
+            self._turn_counter += 1
+            effective_turn_index = self._turn_counter
+        session.add_user_message(user_input)
+        unknown_tool_streak = 0
+        last_tool_results: list[tuple[ToolCall, ToolResult]] = []
+
+        for iteration in range(1, self.config.max_iterations + 1):
+            if token.cancelled:
+                yield AgentEvent(
+                    type="cancelled",
+                    turn_index=effective_turn_index,
+                    iteration=iteration,
+                    stop_reason="cancelled",
+                )
+                return
+
+            yield AgentEvent(
+                type="progress",
+                turn_index=effective_turn_index,
+                iteration=iteration,
+                progress=f"iteration {iteration}",
+            )
+
+            tools = self._tool_definitions(mode)
+            prompt_payload = self._prompt_payload(
+                mode=mode,
+                turn_index=effective_turn_index,
+                iteration=iteration,
+                tools=tools or [],
+            )
+            collector = StreamCollector()
+            try:
+                events = self._stream_provider(
+                    session.messages,
+                    tools,
+                    allow_tool_calls=bool(tools),
+                    prompt_payload=prompt_payload,
+                )
+                for event in collector.collect(
+                    events,
+                    iteration=iteration,
+                    turn_index=effective_turn_index,
+                    emit_text_events=not last_tool_results,
+                ):
+                    yield event
+                    if event.type == "error":
+                        return
+            except MonkeyCodeError as exc:
+                yield AgentEvent(
+                    type="error",
+                    turn_index=effective_turn_index,
+                    iteration=iteration,
+                    error_type=exc.__class__.__name__,
+                    error_message=str(exc),
+                    stop_reason="provider_error",
+                )
+                return
+            except Exception as exc:
+                yield AgentEvent(
+                    type="error",
+                    turn_index=effective_turn_index,
+                    iteration=iteration,
+                    error_type=exc.__class__.__name__,
+                    error_message=str(exc),
+                    stop_reason="stream_error",
+                )
+                return
+
+            response = collector.final_response
+            tool_calls = [_normalize_content_count_instruction(call, user_input) for call in response.tool_calls]
+            if not tool_calls:
+                assistant_text = response.assistant_text
+                if (
+                    last_tool_results
+                    and (not assistant_text.strip() or _looks_like_tool_markup(assistant_text))
+                ):
+                    assistant_text = _tool_result_fallback(last_tool_results[-1][1])
+                if last_tool_results and assistant_text:
+                    yield AgentEvent(
+                        type="text_delta",
+                        turn_index=effective_turn_index,
+                        iteration=iteration,
+                        text=assistant_text,
+                    )
+                session.add_assistant_message(assistant_text)
+                yield AgentEvent(
+                    type="done",
+                    turn_index=effective_turn_index,
+                    iteration=iteration,
+                    stop_reason="model_done",
+                )
+                return
+
+            if self.tool_executor is None:
+                message = "Tool call requested, but tools are not enabled."
+                session.add_assistant_message(response.assistant_text)
+                yield AgentEvent(
+                    type="error",
+                    turn_index=effective_turn_index,
+                    iteration=iteration,
+                    error_type="tools_not_enabled",
+                    error_message=message,
+                    stop_reason="tools_not_enabled",
+                )
+                return
+
+            provider_payload = {"reasoning_content": response.reasoning_text} if response.reasoning_text else None
+            session.add_assistant_tool_calls(
+                tool_calls,
+                content=response.assistant_text,
+                provider_payload=provider_payload,
+            )
+
+            scheduler = ToolScheduler(self.tool_executor, self.config)
+            for event in scheduler.run_tool_calls(
+                tool_calls,
+                mode=mode,
+                cancel_token=token,
+                iteration=iteration,
+                turn_index=effective_turn_index,
+            ):
+                yield event
+                if event.type == "cancelled":
+                    return
+
+            last_tool_results = scheduler.results
+            for tool_call, result in scheduler.results:
+                session.add_tool_result(
+                    tool_call.id,
+                    json.dumps(result.to_dict(), ensure_ascii=False),
+                )
+
+            if scheduler.results and all(
+                result.error_type == "unknown_tool" for _, result in scheduler.results
+            ):
+                unknown_tool_streak += 1
+            else:
+                unknown_tool_streak = 0
+
+            if unknown_tool_streak >= self.config.max_consecutive_unknown_tools:
+                yield AgentEvent(
+                    type="done",
+                    turn_index=effective_turn_index,
+                    iteration=iteration,
+                    stop_reason="unknown_tool_limit",
+                    error_type="unknown_tool_limit",
+                    error_message="model repeatedly requested unknown tools",
+                )
+                return
+
+        summary = _tool_result_fallback(last_tool_results[-1][1]) if last_tool_results else ""
+        if summary:
+            yield AgentEvent(
+                type="text_delta",
+                turn_index=effective_turn_index,
+                iteration=self.config.max_iterations,
+                text=summary,
+            )
+        yield AgentEvent(
+            type="done",
+            turn_index=effective_turn_index,
+            iteration=self.config.max_iterations,
+            stop_reason="max_iterations",
+            progress="max iterations reached",
+        )
+
+    def _stream_provider(
+        self,
+        messages,
+        tools,
+        *,
+        allow_tool_calls: bool,
+        prompt_payload: ProviderPromptPayload,
+    ):
+        signature = inspect.signature(self.provider.stream_chat)
+        parameters = signature.parameters
+        accepts_kwargs = any(
+            parameter.kind == inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters.values()
+        )
+        positional_parameters = [
+            parameter
+            for parameter in parameters.values()
+            if parameter.kind
+            in {
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            }
+        ]
+        accepts_tools = "tools" in parameters or accepts_kwargs or len(positional_parameters) >= 2
+        args = [messages]
+        if tools is not None and accepts_tools:
+            args.append(tools)
+
+        kwargs = {}
+        if "allow_tool_calls" in parameters or accepts_kwargs:
+            kwargs["allow_tool_calls"] = allow_tool_calls
+        if "prompt_payload" in parameters or accepts_kwargs:
+            kwargs["prompt_payload"] = prompt_payload
+        return self.provider.stream_chat(*args, **kwargs)
+
+    def _prompt_payload(
+        self,
+        *,
+        mode: AgentMode,
+        turn_index: int,
+        iteration: int,
+        tools,
+    ) -> ProviderPromptPayload:
+        workspace_root = (
+            self.tool_executor.context.workspace_root
+            if self.tool_executor is not None
+            else Path.cwd()
+        )
+        rendered = self.prompt_builder.build(
+            PromptContext.from_runtime(
+                workspace_root=workspace_root,
+                cwd=Path.cwd(),
+                mode=mode,
+                turn_index=turn_index,
+                iteration=iteration,
+                available_tools=tools,
+            ),
+            injection_state=self._mode_injection_state,
+        )
+        return to_provider_prompt_payload(rendered)
+
+    def _tool_definitions(self, mode: AgentMode):
+        if self.tool_executor is None:
+            return None
+        if mode == AgentMode.PLAN:
+            return self.tool_executor.registry.definitions(allowed_names=PLAN_TOOL_NAMES)
+        return self.tool_executor.registry.definitions()
+
+
+def _looks_like_tool_markup(text: str) -> bool:
+    markers = ["DSML", "<tool_calls", "<invoke", "<锝渢ool_calls", "<锝渋nvoke"]
+    return any(marker in text for marker in markers)
+
+
+def _normalize_content_count_instruction(tool_call: ToolCall, user_text: str) -> ToolCall:
+    if tool_call.name not in {"write_file", "edit_file"} or not tool_call.arguments:
+        return tool_call
+    field = "content" if tool_call.name == "write_file" else "new_text"
+    value = tool_call.arguments.get(field)
+    if not isinstance(value, str):
+        return tool_call
+
+    normalized = _strip_count_suffix_if_instruction(value, user_text)
+    if normalized == value:
+        return tool_call
+
+    arguments = dict(tool_call.arguments)
+    arguments[field] = normalized
+    return replace(
+        tool_call,
+        arguments=arguments,
+        arguments_json=json.dumps(arguments, ensure_ascii=False),
+    )
+
+
+def _strip_count_suffix_if_instruction(value: str, user_text: str) -> str:
+    match = re.fullmatch(
+        r"(?P<content>.+?)(?:这|改成|写成|编辑)?(?P<count>[一二两三四五六七八九十\d]+)个?(?:字|字符)",
+        value,
+    )
+    if not match:
+        match = re.fullmatch(
+            r"(?P<content>.+?)(?:杩??(?P<count>[涓€浜屼袱涓夊洓浜斿叚涓冨叓涔濆崄\d]+)涓??:瀛梶瀛楃)",
+            value,
+        )
+    if not match or value not in user_text:
+        return value
+    content = match.group("content")
+    expected_count = _count_text_to_int(match.group("count"))
+    if expected_count is None or len(content) != expected_count:
+        return value
+    return content
+
+
+def _count_text_to_int(text: str) -> int | None:
+    if text.isdigit():
+        return int(text)
+    values = {
+        "一": 1,
+        "二": 2,
+        "两": 2,
+        "三": 3,
+        "四": 4,
+        "五": 5,
+        "六": 6,
+        "七": 7,
+        "八": 8,
+        "九": 9,
+        "十": 10,
+        "涓€": 1,
+        "浜?": 2,
+        "涓?": 2,
+        "涓夌": 3,
+        "鍥?": 4,
+        "浜斿": 5,
+        "鍏?": 6,
+        "涓冨": 7,
+        "鍏?": 8,
+        "涔?": 9,
+        "鍗?": 10,
+    }
+    return values.get(text)
+
+
+def _tool_result_fallback(result: ToolResult) -> str:
+    if result.success is False:
+        return f"工具 {result.tool_name} 执行失败：{result.error_message or result.error_type}"
+
+    output = result.output if isinstance(result.output, dict) else {}
+    if result.tool_name == "find_files":
+        files = output.get("files") or []
+        if not files:
+            return "没有找到匹配的文件。"
+        lines = "\n".join(f"- {path}" for path in files[:50])
+        suffix = "\n结果已截断。" if output.get("truncated") else ""
+        return f"找到这些文件：\n{lines}{suffix}"
+
+    if result.tool_name == "search_code":
+        matches = output.get("matches") or []
+        if not matches:
+            return "没有找到匹配内容。"
+        lines = "\n".join(
+            f"- {item.get('path')}:{item.get('line')} {item.get('text', '').strip()}"
+            for item in matches[:30]
+        )
+        suffix = "\n结果已截断。" if output.get("truncated") else ""
+        return f"找到这些匹配：\n{lines}{suffix}"
+
+    if result.tool_name == "read_file":
+        path = output.get("path", "")
+        content = output.get("content", "")
+        return f"{path} 内容：\n{content}"
+
+    if result.tool_name in {"write_file", "edit_file"}:
+        return f"工具 {result.tool_name} 执行成功：{output}"
+
+    if result.tool_name == "run_command":
+        stdout_text = output.get("stdout", "")
+        stderr_text = output.get("stderr", "")
+        exit_code = output.get("exit_code")
+        return f"命令退出码：{exit_code}\nstdout:\n{stdout_text}\nstderr:\n{stderr_text}"
+
+    return f"工具 {result.tool_name} 执行成功：{output}"
