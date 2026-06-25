@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import shutil
 import subprocess
 import threading
 import time
@@ -84,11 +85,16 @@ class StdioTransport(McpTransport):
             return
         if not self.config.command:
             raise McpTransportError("stdio MCP server command is missing")
+        executable = shutil.which(self.config.command)
+        if executable is None:
+            raise McpTransportError(
+                f"stdio MCP server {self.config.name}: command {self.config.command!r} not found"
+            )
         env = os.environ.copy()
         env.update(self.config.env)
         try:
             self.process = subprocess.Popen(
-                [self.config.command, *self.config.args],
+                [executable, *self.config.args],
                 cwd=str(self.cwd),
                 env=env,
                 stdin=subprocess.PIPE,

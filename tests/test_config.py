@@ -38,6 +38,60 @@ options:
     assert config.options["thinking"]["type"] == "adaptive"
     assert "sk-secret-value" not in str(config)
     assert "***" in str(config)
+    assert config.context.context_window_tokens == 32000
+    assert config.context.archive_dir == ".monkeycode/context"
+
+
+def test_loads_context_config_overrides(tmp_path: Path) -> None:
+    path = write_config(
+        tmp_path,
+        """
+protocol: openai
+model: gpt-test
+base_url: https://example.test/v1
+api_key: sk-secret-value
+context:
+  enabled: false
+  context_window_tokens: 64000
+  auto_safety_margin_tokens: 8000
+  manual_safety_margin_tokens: 1000
+  recent_tail_tokens: 12000
+  recent_tail_min_messages: 7
+  single_tool_result_tokens: 4000
+  turn_tool_results_tokens: 9000
+  archive_dir: ".monkeycode/custom-context"
+""",
+    )
+
+    config = load_config(path)
+
+    assert config.context.enabled is False
+    assert config.context.context_window_tokens == 64000
+    assert config.context.auto_safety_margin_tokens == 8000
+    assert config.context.manual_safety_margin_tokens == 1000
+    assert config.context.recent_tail_tokens == 12000
+    assert config.context.recent_tail_min_messages == 7
+    assert config.context.single_tool_result_tokens == 4000
+    assert config.context.turn_tool_results_tokens == 9000
+    assert config.context.archive_dir == ".monkeycode/custom-context"
+
+
+def test_rejects_invalid_context_config(tmp_path: Path) -> None:
+    path = write_config(
+        tmp_path,
+        """
+protocol: openai
+model: gpt-test
+base_url: https://example.test/v1
+api_key: sk-secret-value
+context:
+  context_window_tokens: 1000
+  auto_safety_margin_tokens: 1000
+""",
+    )
+
+    with pytest.raises(ConfigError, match="context_window_tokens"):
+        load_config(path)
 
 
 @pytest.mark.parametrize("field", ["protocol", "model", "base_url", "api_key"])

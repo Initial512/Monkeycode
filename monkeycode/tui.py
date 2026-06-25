@@ -8,6 +8,7 @@ from typing import TextIO
 
 from monkeycode.agent import AgentRunner
 from monkeycode.config import AppConfig
+from monkeycode.context import ContextStatus
 from monkeycode.events import AgentConfig, AgentEvent, AgentMode, CancellationToken
 from monkeycode.errors import MonkeyCodeError
 from monkeycode.permissions import HumanDecision, PermissionDecision, PermissionMode, PermissionRequest
@@ -18,6 +19,7 @@ from monkeycode.tools.executor import ToolExecutor
 EXIT_COMMANDS = {"/exit", "/quit", "exit", "quit"}
 PLAN_COMMANDS = {"/plan"}
 DEFAULT_COMMANDS = {"/default"}
+COMPACT_COMMANDS = {"/compact"}
 SHIFT_TAB_SEQUENCE = "\x1b[Z"
 PERMISSION_TOGGLE_SEQUENCES = {SHIFT_TAB_SEQUENCE, "\t"}
 PERMISSION_MODE_LABELS = {
@@ -156,6 +158,7 @@ def run_chat_loop(
             ),
             max_output_chars=(tool_executor.context.max_output_chars if tool_executor else 12000),
         ),
+        context_config=config.context,
     )
     _write_text(stdout, render_startup_banner(config))
     stdout.flush()
@@ -191,6 +194,12 @@ def run_chat_loop(
         if command in DEFAULT_COMMANDS:
             mode = AgentMode.EXECUTE
             _consume_event(AgentEvent(type="mode_changed", mode=mode), stdout)
+            _write_text(stdout, "\n")
+            stdout.flush()
+            continue
+        if command in COMPACT_COMMANDS:
+            status = agent.compact_now(session)
+            _write_context_status(status, stdout, manual=True)
             _write_text(stdout, "\n")
             stdout.flush()
             continue
@@ -274,6 +283,11 @@ def _consume_event(event: AgentEvent, stdout: TextIO) -> None:
         if cache_summary:
             _write_text(stdout, f"\n[cache] {cache_summary}\n")
             stdout.flush()
+        return
+    if event.type == "context":
+        status = event.metadata.get("context_status")
+        if isinstance(status, ContextStatus):
+            _write_context_status(status, stdout, manual=False)
         return
     if event.type == "error":
         _write_text(stdout, f"\nError: {event.error_message or event.error_type}\n")
@@ -396,6 +410,37 @@ def _cache_summary(cache_usage: object) -> str | None:
     if cached is not None:
         return f"{provider} cached={cached}"
     return f"{provider} available"
+
+
+def _write_context_status(status: ContextStatus, stdout: TextIO, *, manual: bool) -> None:
+    message = _context_status_text(status, manual=manual)
+    if not message:
+        return
+    _write_text(stdout, f"\n[context] {message}\n")
+    stdout.flush()
+
+
+def _context_status_text(status: ContextStatus, *, manual: bool) -> str | None:
+    if not status.enabled:
+        return "context management disabled" if manual else None
+    parts: list[str] = []
+    if status.archived_count:
+        parts.append(f"archived {status.archived_count} tool result(s)")
+    if status.summary_created:
+        parts.append("summary created")
+    elif status.breaker_active:
+        parts.append("summary breaker active")
+    elif status.error_message:
+        parts.append(f"summary failed: {status.error_message}")
+    if status.estimated_tokens:
+        parts.append(f"estimated {status.estimated_tokens} tokens")
+    if not parts and manual:
+        if status.skipped_reason == "within_budget":
+            return "no compression needed"
+        if status.skipped_reason == "nothing_to_summarize":
+            return "nothing to summarize"
+        return status.skipped_reason or "no compression needed"
+    return "; ".join(parts) if parts else None
 
 
 def _prompt_for_mode(mode: AgentMode, tool_executor: ToolExecutor | None = None) -> str:

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from pathlib import Path
+import json
 
 from monkeycode.agent import AgentRunner
+from monkeycode.config import ContextConfig
 from monkeycode.events import AgentConfig, AgentMode, CancellationToken
 from monkeycode.messages import StreamEvent, ToolCall
 from monkeycode.session import ChatSession
@@ -64,6 +66,50 @@ def test_agent_runner_runs_tool_then_continues(tmp_path: Path) -> None:
     assert provider.calls[1][0][-2].provider_payload == {"reasoning_content": "Need file."}
     assert any(event.type == "tool_result" for event in events)
     assert events[-1].stop_reason == "model_done"
+
+
+def test_agent_runner_archives_large_tool_result_before_next_provider_call(tmp_path: Path) -> None:
+    (tmp_path / "README.md").write_text("MonkeyCode" * 200, encoding="utf-8")
+    provider = ScriptedProvider(
+        [
+            [
+                StreamEvent(
+                    type="tool_call",
+                    tool_call=tool_call("read_file", {"path": "README.md"}),
+                ),
+                StreamEvent(type="done"),
+            ],
+            [StreamEvent(type="text_delta", text="Done."), StreamEvent(type="done")],
+        ]
+    )
+    runner = AgentRunner(
+        provider,
+        tool_executor=create_default_executor(tmp_path),
+        context_config=ContextConfig(
+            context_window_tokens=32000,
+            single_tool_result_tokens=10,
+            turn_tool_results_tokens=20,
+        ),
+    )
+
+    events = list(runner.run_turn("read", ChatSession()))
+
+    tool_history = provider.calls[1][0][-1]
+    payload = json.loads(tool_history.content)
+    assert payload["archived"] is True
+    assert (tmp_path / payload["archive_path"]).exists()
+    assert any(event.type == "context" for event in events)
+
+
+def test_agent_runner_records_provider_usage() -> None:
+    provider = ScriptedProvider(
+        [[StreamEvent(type="usage", usage={"prompt_tokens": 77}), StreamEvent(type="done")]]
+    )
+    runner = AgentRunner(provider)
+
+    list(runner.run_turn("hi", ChatSession()))
+
+    assert runner.context_manager.estimator._anchor_tokens == 77
 
 
 def test_agent_runner_continues_after_tool_failure(tmp_path: Path) -> None:
@@ -160,4 +206,3 @@ def test_agent_runner_honors_cancelled_token() -> None:
 
     assert events[-1].type == "cancelled"
     assert provider.calls == []
-

@@ -155,6 +155,22 @@ def test_mode_commands_are_printed_without_calling_provider() -> None:
     assert "[agent] cancelled" in output
 
 
+def test_compact_command_prints_status_without_calling_provider() -> None:
+    provider = FakeProvider()
+    stdout = StringIO()
+
+    code = run_chat_loop(
+        config(),
+        provider,
+        stdin=StringIO("/compact\nquit\n"),
+        stdout=stdout,
+    )
+
+    assert code == 0
+    assert provider.calls == []
+    assert "[context] no compression needed" in stdout.getvalue()
+
+
 def test_plan_mode_confirmation_can_switch_back_to_execute_mode(tmp_path) -> None:
     provider = ModeCaptureProvider()
     stdout = StringIO()

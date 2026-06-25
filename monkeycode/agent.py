@@ -7,6 +7,8 @@ from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
 
+from monkeycode.config import ContextConfig
+from monkeycode.context import ContextManager, ContextStatus
 from monkeycode.errors import MonkeyCodeError
 from monkeycode.events import AgentConfig, AgentEvent, AgentMode, CancellationToken
 from monkeycode.messages import ToolCall
@@ -29,6 +31,8 @@ class AgentRunner:
         *,
         tool_executor: ToolExecutor | None = None,
         config: AgentConfig | None = None,
+        context_config: ContextConfig | None = None,
+        context_manager: ContextManager | None = None,
         prompt_builder: PromptBuilder | None = None,
     ) -> None:
         self.provider = provider
@@ -37,6 +41,16 @@ class AgentRunner:
         self.prompt_builder = prompt_builder or PromptBuilder()
         self._mode_injection_state = ModeInjectionState()
         self._turn_counter = 0
+        workspace_root = (
+            self.tool_executor.context.workspace_root
+            if self.tool_executor is not None
+            else Path.cwd()
+        )
+        self.context_manager = context_manager or ContextManager(
+            provider,
+            workspace_root,
+            context_config or ContextConfig(),
+        )
 
     def run_turn(
         self,
@@ -80,6 +94,18 @@ class AgentRunner:
                 iteration=iteration,
                 tools=tools or [],
             )
+            context_status = self.context_manager.prepare_before_request(
+                session,
+                prompt_payload=prompt_payload,
+                tools=tools or [],
+            )
+            if _should_emit_context_status(context_status):
+                yield AgentEvent(
+                    type="context",
+                    turn_index=effective_turn_index,
+                    iteration=iteration,
+                    metadata={"context_status": context_status},
+                )
             collector = StreamCollector()
             try:
                 events = self._stream_provider(
@@ -94,6 +120,8 @@ class AgentRunner:
                     turn_index=effective_turn_index,
                     emit_text_events=not last_tool_results,
                 ):
+                    if event.type == "usage":
+                        self.context_manager.record_usage(event.usage)
                     yield event
                     if event.type == "error":
                         return
@@ -284,10 +312,17 @@ class AgentRunner:
             return self.tool_executor.registry.definitions(allowed_names=PLAN_TOOL_NAMES)
         return self.tool_executor.registry.definitions()
 
+    def compact_now(self, session: ChatSession) -> ContextStatus:
+        return self.context_manager.compact_now(session)
+
 
 def _looks_like_tool_markup(text: str) -> bool:
     markers = ["DSML", "<tool_calls", "<invoke", "<锝渢ool_calls", "<锝渋nvoke"]
     return any(marker in text for marker in markers)
+
+
+def _should_emit_context_status(status: ContextStatus) -> bool:
+    return bool(status.changed or status.error_message or status.breaker_active)
 
 
 def _normalize_content_count_instruction(tool_call: ToolCall, user_text: str) -> ToolCall:

@@ -15,6 +15,9 @@ class ChatSession:
     def messages(self) -> list[ChatMessage]:
         return list(self._messages)
 
+    def replace_messages(self, messages: list[ChatMessage]) -> None:
+        self._messages = list(messages)
+
     def add_user_message(self, content: str) -> None:
         self._messages.append(ChatMessage(role="user", content=_sanitize_message_content(content)))
 

@@ -56,6 +56,7 @@ python -m monkeycode --permission-mode "Full access"
 - `/plan`: 切换到计划模式，只允许读类工具。计划输出后会询问是否确认执行，输入 `y` 自动进入执行模式并继续，输入 `n` 保持计划模式。
 - `/default`: 切换回默认执行模式，允许完整工具集参与实际修改。
 - `/cancel`: 取消当前可取消的 Agent Loop 检查点。
+- `/compact`: 手动触发上下文压缩，使用更窄的安全余量；如果当前历史仍在预算内，会提示无需压缩。
 
 Plan Mode 允许：
 - `read_file`
@@ -178,13 +179,33 @@ rules:
 - `s`: 本会话允许，会写入内存规则，后续同目标调用不再询问。
 - `n`: 拒绝，返回结构化工具失败结果，Agent Loop 可继续调整策略。
 
+## 上下文管理
+
+MonkeyCode 会在每次 API 请求前管理上下文大小。第一层会优先处理工具结果：单个工具结果或同一轮工具结果合计过大时，完整结果会归档到 `<workspace>/.monkeycode/context/archives/`，对话历史里只保留预览、`archive_path` 和重新读取提示。
+
+当整体历史接近窗口上限时，MonkeyCode 会调用当前 provider 生成结构化摘要，替换较早历史并保留近期原文。摘要请求不会携带工具能力，并会要求模型只输出正式摘要。压缩后的边界消息会提醒模型：摘要和预览不是完整事实来源，需要代码、文件或归档细节时必须重新调用 `read_file`，不要凭摘要脑补。
+
+默认配置可以在 YAML 中覆盖：
+
+```yaml
+context:
+  enabled: true
+  context_window_tokens: 32000
+  auto_safety_margin_tokens: 13000
+  manual_safety_margin_tokens: 3000
+  recent_tail_tokens: 10000
+  recent_tail_min_messages: 5
+  single_tool_result_tokens: 6000
+  turn_tool_results_tokens: 12000
+  archive_dir: ".monkeycode/context"
+```
+
 ## 当前边界
 
 当前不支持：
 - 网络请求限制
 - 资源配额
 - 审计日志
-- 上下文压缩
 - Git 专用工具、浏览器工具、网络搜索工具或外部服务工具
 - 长期记忆、向量索引、RAG 或代码语义索引
 - MCP Resources、Prompts、Sampling、健康检查和自动重连

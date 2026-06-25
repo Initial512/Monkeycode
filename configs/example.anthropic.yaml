@@ -8,3 +8,14 @@ options:
   thinking:
     type: adaptive
     effort: medium
+
+context:
+  enabled: true
+  context_window_tokens: 32000
+  auto_safety_margin_tokens: 13000
+  manual_safety_margin_tokens: 3000
+  recent_tail_tokens: 10000
+  recent_tail_min_messages: 5
+  single_tool_result_tokens: 6000
+  turn_tool_results_tokens: 12000
+  archive_dir: ".monkeycode/context"

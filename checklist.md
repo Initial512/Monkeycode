@@ -1,53 +1,101 @@
-# MonkeyCode MCP 客户端验收清单
+# MonkeyCode 上下文管理验收清单
 
-## 配置行为
+## 配置检查
 
-- [ ] 用户级 `~/.monkeycode/mcp.yaml` 可以被读取。
-- [ ] 项目级 `<workspace>/monkeycode.mcp.yaml` 可以被读取。
-- [ ] 项目级同名 server 覆盖用户级同名 server。
-- [ ] stdio server 缺少 `command` 时返回 `ConfigError`。
-- [ ] HTTP server 缺少 `url` 时返回 `ConfigError`。
-- [ ] 未知 `transport` 返回 `ConfigError`。
-- [ ] `${VAR}` 可以在 `args`、`env`、`url`、`headers` 中展开。
-- [ ] 缺失环境变量返回 `ConfigError`，错误信息包含变量名。
+- [ ] 未配置 `context` 时，MonkeyCode 使用默认上下文管理配置。
+  - 通过标准：配置单测断言默认窗口、余量、阈值和归档目录全部符合设计值。
+- [ ] 配置文件中的 `context` 段可以覆盖默认值。
+  - 通过标准：配置单测断言覆盖后的值进入 Agent 初始化。
+- [ ] 非法上下文配置会返回明确错误。
+  - 通过标准：非法数值不会静默回退，错误信息指向对应配置字段。
 
-## JSON-RPC 和传输
+## 轻量预防检查
 
-- [ ] JSON-RPC request id 按调用递增。
-- [ ] JSON-RPC response 能按 id 正确匹配。
-- [ ] JSON-RPC error response 转为结构化异常。
-- [ ] fake stdio server 可以完成 initialize。
-- [ ] fake stdio server 可以完成 tools/list。
-- [ ] fake stdio server 可以完成 tools/call。
-- [ ] fake HTTP server 的 JSON 响应可以被解析。
-- [ ] fake HTTP server 的 SSE `data:` 响应可以被解析。
-- [ ] HTTP 请求包含 `MCP-Protocol-Version: 2025-06-18`。
+- [ ] 单个超阈值工具结果会被归档。
+  - 通过标准：会话历史中的对应 `tool` 消息只保留预览、`archive_path` 和重新读取提示。
+- [ ] 归档文件包含完整工具结果。
+  - 通过标准：使用 UTF-8 读取归档 JSON，可以看到完整 `ToolResult.to_dict()` 内容。
+- [ ] 多个工具结果合计超阈值时，优先归档较大的结果。
+  - 通过标准：单测构造大、中、小三个结果，断言归档顺序从大到小。
+- [ ] 未超阈值工具结果不被归档。
+  - 通过标准：历史内容保持原工具结果 JSON。
+- [ ] 归档后的工具消息仍保留原 `tool_call_id`。
+  - 通过标准：provider 请求前的消息仍能和上一条 assistant tool call 对应。
 
-## 工具适配
+## 重量兜底检查
 
-- [ ] MCP 工具注册名为 `server__tool`。
-- [ ] MCP 工具描述包含远端描述和来源 server。
-- [ ] MCP `inputSchema` 映射到 `parameters_schema`。
-- [ ] 缺失 `inputSchema` 时使用空 object schema。
-- [ ] 成功的 `tools/call` 返回 `ToolResult(success=True)`。
-- [ ] 远端工具错误返回 `ToolResult(success=False, error_type="mcp_tool_error")`。
-- [ ] 断开的 server 工具调用返回结构化失败，不抛崩 Agent Loop。
+- [ ] 长历史接近窗口上限时会触发摘要。
+  - 通过标准：假 provider 收到摘要请求，原历史较早部分被结构化摘要替换。
+- [ ] 近期原文被保留。
+  - 通过标准：尾部保留约 `10000` token；不足时至少保留 `5` 条消息。
+- [ ] 摘要请求不允许工具调用。
+  - 通过标准：假 provider 记录到 `tools` 为空或未传入，`allow_tool_calls=False`。
+- [ ] 摘要包含固定结构。
+  - 通过标准：摘要文本包含当前目标、已完成事实、关键决策、未完成事项、重要文件/路径、归档索引、风险和下一步建议。
+- [ ] 压缩后追加边界消息。
+  - 通过标准：历史中可观察到提示模型需要细节时重新读取文件或归档，不得凭摘要脑补代码。
+- [ ] 摘要失败不破坏原历史。
+  - 通过标准：假 provider 抛错后，会话消息与压缩前一致。
+- [ ] 摘要连续失败 3 次后熔断。
+  - 通过标准：第 4 次不会继续发起摘要请求，并返回可观察状态。
 
-## 集成边界
+## 手动触发检查
 
-- [ ] 内置工具仍然注册并可用。
-- [ ] 单个 MCP Server 初始化失败时，其他 server 工具仍注册成功。
-- [ ] MCP 工具在执行模式下可以调用。
-- [ ] MCP 工具在 Plan Mode 默认返回 `tool_not_allowed_in_plan_mode`。
-- [ ] MCP 工具策略为有副作用、不并发、受现有权限系统约束。
-- [ ] MCP 配置不存在时 MonkeyCode 正常启动，只使用内置工具。
+- [ ] `/compact` 可以触发手动压缩。
+  - 通过标准：TUI 单测输入 `/compact`，调用上下文管理器手动入口。
+- [ ] 手动触发使用 `3000` token 安全余量。
+  - 通过标准：单测断言手动路径传入手动余量，而不是自动余量。
+- [ ] 手动压缩输出简短状态。
+  - 通过标准：终端输出说明已压缩、无需压缩、摘要失败或熔断，不打印完整归档 JSON。
 
-## 验证命令
+## 集成检查
 
-- [ ] `python -m pytest` 通过。
-- [ ] `tmux -V` 已执行并记录结果。
-- [ ] 如果没有 tmux，PowerShell stdin/stdout E2E 已覆盖 fake stdio server 加载、工具发现、工具调用和失败 server 隔离。
+- [ ] 每次 provider 请求前执行上下文管理。
+  - 通过标准：AgentRunner 单测断言 provider 收到的是压缩后的历史。
+- [ ] provider usage 会更新估算锚点。
+  - 通过标准：收到 usage 事件后，后续估算使用该 usage。
+- [ ] OpenAI provider 现有请求格式不回退。
+  - 通过标准：现有 OpenAI provider 测试全部通过。
+- [ ] Anthropic provider 现有请求格式不回退。
+  - 通过标准：现有 Anthropic provider 测试全部通过。
+- [ ] Plan Mode 权限边界不回退。
+  - 通过标准：Plan Mode 仍只允许读类工具，MCP 工具仍被拒绝。
+- [ ] MCP 工具结果也可以被上下文管理处理。
+  - 通过标准：MCP 工具包装后的 `ToolResult` 能进入轻量归档判断。
 
-## 通过标准
+## 错误路径和边界场景
 
-全部清单项有命令输出、测试结果或可复现步骤作为证据；失败项必须说明实际结果、影响范围和修复状态。
+- [ ] 归档目录不存在时会自动创建。
+  - 通过标准：压缩后目录和归档文件存在。
+- [ ] 归档写入失败时不丢失工具结果。
+  - 通过标准：历史保留原工具结果或返回明确错误，不写入半截压缩消息。
+- [ ] 没有 usage 的情况下仍可估算。
+  - 通过标准：字符数估算路径可触发压缩判断。
+- [ ] 已归档工具结果不会重复归档。
+  - 通过标准：第二次请求前不会为同一条消息生成新归档。
+- [ ] 用户近期原始消息不会被轻量预防压缩。
+  - 通过标准：仅工具结果被轻量归档。
+
+## 必须运行的验证命令
+
+- [ ] `python -m pytest tests/test_context_estimator.py tests/test_context_archiver.py tests/test_context_compactor.py`
+  - 通过标准：全部通过。
+- [ ] `python -m pytest tests/test_agent_runner.py tests/test_tui.py tests/test_config.py`
+  - 通过标准：全部通过。
+- [ ] `python -m pytest`
+  - 通过标准：全量测试通过。
+- [ ] `git diff --check`
+  - 通过标准：无 whitespace 错误。
+
+## 端到端场景
+
+- [ ] 启动 MonkeyCode 后输入一个会触发工具读取大量内容的真实请求。
+  - 通过标准：终端显示工具调用完成，并显示简短压缩状态。
+- [ ] 对话继续追问归档内容细节。
+  - 通过标准：模型根据边界消息选择重新读取 `archive_path`，而不是直接凭摘要编造。
+- [ ] 输入 `/compact` 手动触发压缩。
+  - 通过标准：终端显示手动压缩状态，后续对话仍能继续。
+- [ ] 对照本 checklist 逐项记录实际证据。
+  - 通过标准：每项通过都有命令输出、终端观察或可复现步骤作为证据。
+- [ ] 若当前 Windows PowerShell 没有 `tmux`，记录 `tmux -V` 的原始错误，并使用 PowerShell/Python 等价 E2E 验证补足。
+  - 通过标准：报告中说明 tmux 不可用原因，并给出替代 E2E 输出。

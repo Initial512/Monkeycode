@@ -1,220 +1,88 @@
-# MonkeyCode MCP 客户端技术设计
+# MonkeyCode 上下文管理技术设计
 
 ## 架构概览
 
-MCP Client v1 作为工具注册前置扩展接入 MonkeyCode。启动时先创建内置工具注册表，再读取 MCP 配置，逐个 server 建立 session，发现远端工具，并把远端工具包装为 MonkeyCode `Tool` 后注册进同一个 `ToolRegistry`。
+新增一个上下文管理层，放在 Agent Loop 发起 provider 请求之前。它负责两件事：
 
-整体流程：
+1. 轻量预防：检查工具结果消息大小，把过大的工具结果归档到 workspace 内文件，并把历史里的工具结果替换为预览。
+2. 重量兜底：当估算上下文接近窗口上限时，复用当前 provider 生成结构化摘要，替换较早历史，保留近期原文。
 
-1. CLI 加载 LLM 配置。
-2. CLI 创建默认工具注册表。
-3. CLI 读取用户级和项目级 MCP 配置。
-4. MCP manager 尽力连接每个 server，执行 initialize 和 tools/list。
-5. 每个远端工具被包装为 `server__tool`。
-6. Agent Loop 使用现有工具定义列表和执行器。
-7. MCP 工具执行时通过 cached session 调用 `tools/call`。
-8. 退出时关闭所有 MCP session。
+上下文管理层不改变 provider 协议、不改变工具权限系统、不改变工具执行流程；它只改写传给 provider 的会话历史，并把归档文件路径写回历史，供后续 `read_file` 重新读取。
 
-## 模块划分
+## 组件和模块划分
 
-### MCP 配置模块
+- `ContextConfig`：保存上下文窗口、阈值、安全余量、近期保留策略和归档目录配置。
+- `TokenEstimator`：记录最近一次 API usage，基于 usage 锚点和字符数估算当前历史 token。
+- `ToolResultArchiver`：将完整工具结果写入 `<workspace>/.monkeycode/context/archives/`，生成预览消息。
+- `ConversationCompactor`：判断是否需要重量兜底摘要，调用 provider 生成正式摘要并替换较早消息。
+- `ContextManager`：对外提供“请求前压缩”和“手动压缩”两个入口，协调估算、归档、摘要和熔断。
+- TUI 命令入口：新增 `/compact`，触发手动重量兜底压缩；自动压缩仍发生在每次 API 请求前。
 
-职责：
-- 读取 `~/.monkeycode/mcp.yaml` 和 `<workspace>/monkeycode.mcp.yaml`。
-- 合并两层配置，项目级覆盖用户级。
-- 校验 server 名称、transport 类型和必填字段。
-- 展开 `${VAR}` 环境变量。
-- 统一抛出 `ConfigError`。
+## 核心接口和数据结构
 
-核心数据：
-- `McpConfig`
-- `McpServerConfig`
-- `StdioServerConfig`
-- `HttpServerConfig`
-
-### JSON-RPC 模块
-
-职责：
-- 生成递增 request id。
-- 构造 JSON-RPC 2.0 request。
-- 解析 response、error、notification。
-- 按 request id 匹配响应。
-- 把 JSON-RPC error 转为内部异常。
-
-核心接口：
-- `JsonRpcEndpoint.request(method, params)`
-- `JsonRpcError`
-
-### Transport 模块
-
-职责：
-- 提供统一的 send/request 能力。
-- stdio transport 管理子进程 stdin/stdout/stderr。
-- HTTP transport 发送 Streamable HTTP request。
-- 支持关闭连接和清理资源。
-
-stdio 决策：
-- 使用子进程 stdin/stdout 的换行分隔 JSON。
-- 每次写入后 flush。
-- stdout 逐行读取并解析。
-- stderr 作为诊断信息缓存。
-
-HTTP 决策：
-- 每个 request 用 POST。
-- 请求头包含 `Accept: application/json, text/event-stream`。
-- 请求头包含 `MCP-Protocol-Version: 2025-06-18`。
-- JSON 响应直接解析。
-- SSE 响应读取 `data:` 行并解析 JSON-RPC response。
-
-### Session 模块
-
-职责：
-- 管理单个 MCP Server 的生命周期。
-- 执行 `initialize`。
-- 执行 `tools/list`。
-- 执行 `tools/call`。
-- 记录 server 名称和诊断错误。
-- 关闭 transport。
-
-### Tool 适配模块
-
-职责：
-- 把远端 MCP tool 包装为 MonkeyCode `Tool`。
-- `name` 使用 `server__tool`。
-- `description` 包含远端描述和来源 server。
-- `parameters_schema` 使用 `inputSchema`，缺失时使用空 object schema。
-- `policy` 使用 side-effect 策略：不进 Plan Mode、不并发、可能有副作用。
-- `execute()` 调用 `tools/call` 并转换 `ToolResult`。
-
-### Manager/Registry 集成
-
-职责：
-- 持有多个 session。
-- 启动时尽力注册 MCP tools。
-- 单 server 失败时记录失败并继续。
-- 提供关闭方法，供 TUI 结束时清理。
-
-## 核心接口
-
-### MCP 配置路径
-
-```text
-~/.monkeycode/mcp.yaml
-<workspace>/monkeycode.mcp.yaml
-```
-
-### MCP 配置格式
+配置新增顶层 `context` 段，未配置时使用默认值：
 
 ```yaml
-mcp_servers:
-  filesystem:
-    transport: stdio
-    command: npx
-    args: ["-y", "@modelcontextprotocol/server-filesystem", "${PWD}"]
-    env:
-      TOKEN: "${TOKEN}"
-
-  docs:
-    transport: http
-    url: "https://example.com/mcp"
-    headers:
-      Authorization: "Bearer ${MCP_TOKEN}"
+context:
+  enabled: true
+  context_window_tokens: 32000
+  auto_safety_margin_tokens: 13000
+  manual_safety_margin_tokens: 3000
+  recent_tail_tokens: 10000
+  recent_tail_min_messages: 5
+  single_tool_result_tokens: 6000
+  turn_tool_results_tokens: 12000
+  archive_dir: ".monkeycode/context"
 ```
 
-### Tool 命名
+关键行为接口：
 
-```text
-<server_name>__<remote_tool_name>
-```
+- `ContextManager.prepare_before_request(session, mode, prompt_payload, tools)`：每次 provider 请求前调用；先轻量归档，再按自动余量判断是否摘要。
+- `ContextManager.compact_now(session)`：由 `/compact` 调用；使用手动余量判断并尽量执行重量兜底。
+- `ContextManager.record_usage(usage)`：由 `AgentRunner` 在收到 provider usage 事件后调用，更新估算锚点。
+- `ContextManager.format_status()`：返回简短状态，用于 TUI 展示归档数量、摘要状态或熔断状态。
 
-### MCP ToolPolicy
+归档后的工具结果消息仍保持 `role="tool"` 和原 `tool_call_id`，内容变为 JSON 字符串，包含：
 
-```text
-category="side_effect"
-allowed_in_plan_mode=False
-can_run_parallel=False
-has_side_effects=True
-```
+- 原工具名、成功状态和错误字段摘要。
+- `archived: true`。
+- `archive_path`：workspace 相对路径。
+- `preview`：按字符截断的可读预览。
+- `instruction`：需要完整细节时使用 `read_file` 读取归档路径。
 
-## 数据流
+重量摘要替换为普通历史消息，不伪造工具调用。摘要后追加一条边界消息，说明摘要和预览不是完整事实来源，需要细节必须重新读取归档或源文件。
 
-### 启动注册
+## 模块交互和数据流
 
-1. `main()` 解析 CLI 参数。
-2. `create_default_registry()` 注册内置工具。
-3. `load_mcp_config(workspace)` 读取两层 MCP YAML。
-4. `McpToolManager.connect_and_register(registry)` 遍历 server。
-5. 每个 server 成功后注册远端工具；失败则记录诊断。
-6. `ToolExecutor` 使用已经包含内置工具和 MCP 工具的 registry。
+1. 用户输入进入 `ChatSession`。
+2. `AgentRunner` 构造 prompt payload 和工具定义。
+3. 发起 provider 请求前调用 `ContextManager.prepare_before_request()`。
+4. 轻量预防扫描历史中的工具结果：
+   - 单个结果超阈值立即归档。
+   - 同一批工具结果合计超阈值时，从大到小归档。
+5. `TokenEstimator` 估算系统提示、工具定义和会话历史总量。
+6. 如果估算值超过 `context_window_tokens - safety_margin`，`ConversationCompactor` 发起摘要请求：
+   - 不传 tools。
+   - `allow_tool_calls=False`。
+   - prompt 明确禁止工具调用，要求先内部分析草稿，再只输出正式摘要。
+7. 摘要成功后，保留尾部约 10000 token 或至少 5 条消息，较早消息替换为结构化摘要和边界消息。
+8. provider 正常流式返回；`usage` 事件更新估算锚点。
+9. 工具执行结束后，工具结果先按现有流程进入 session；下一次 provider 请求前再统一压缩。
 
-### 工具调用
+## 关键技术决策
 
-1. 模型请求 `server__tool`。
-2. `ToolScheduler` 检查 Plan Mode 策略。
-3. `ToolExecutor` 做参数 schema 校验和权限判断。
-4. `McpTool.execute()` 调用 session 的 `tools/call`。
-5. session 通过 transport 发送 JSON-RPC request。
-6. response 转换为 `ToolResult` 回灌给 Agent Loop。
-
-### 关闭清理
-
-1. TUI 退出时调用 executor 或 manager 的 close hook。
-2. manager 关闭所有 session。
-3. stdio transport 关闭 stdin 并终止残留子进程。
-4. HTTP transport 关闭连接资源。
-
-## 关键技术决策及理由
-
-### MCP 配置独立于 LLM 配置
-
-理由：
-- 避免扩大现有 `config.yaml` 的职责。
-- MCP server 数量和凭证可能随项目变化，更适合独立文件。
-- 用户级和项目级合并规则更清晰。
-
-### MCP 工具统一视为可能有副作用
-
-理由：
-- v1 无法可靠判断远端工具是否只读。
-- 默认不进 Plan Mode 可以避免计划阶段误执行外部副作用。
-- 先保证安全边界，后续可增加只读标注白名单。
-
-### 单 server 失败不阻塞启动
-
-理由：
-- MCP server 是增强能力，不应该破坏内置工具和基础聊天。
-- 多 server 场景下失败隔离能提升可用性。
-- 诊断信息保留给用户排查即可。
-
-### stdio 和 HTTP 共用 JSON-RPC 层
-
-理由：
-- 两种传输只负责收发字节或 HTTP payload。
-- request id、error 解析和响应匹配逻辑应只实现一次。
-- 后续增加 transport 时可以复用 session 和 tool adapter。
+- 归档目录放在 workspace 内：复用现有 `read_file`，不新增跨目录读取能力。
+- 默认窗口使用 `32000`：对未知模型偏保守，避免上下文溢出；大窗口模型可通过配置覆盖。
+- 归档文件使用 JSON：完整保留 `ToolResult.to_dict()`，便于人读和后续工具读取。
+- 摘要请求复用当前 provider：保持 OpenAI/Anthropic 一致，不新增 provider 类型。
+- 摘要不携带工具定义：同时设置 `allow_tool_calls=False`，满足“禁止工具调用”。
+- 手动命令使用 `/compact`：和现有 `/plan`、`/default`、`/cancel` 风格一致。
+- 熔断计数保存在会话级上下文管理器内：连续失败 3 次后本会话停止重量摘要，但轻量归档继续工作。
 
 ## 风险和回退方案
 
-### HTTP SSE 响应格式差异
-
-风险：不同 server SSE 事件字段可能略有差异。
-
-回退：v1 只解析标准 `data:` JSON 行；解析不到时返回结构化 MCP 连接错误。
-
-### stdio server 卡死
-
-风险：子进程不返回响应会阻塞工具调用。
-
-回退：复用现有工具超时；transport request 支持超时，超时后返回结构化失败。
-
-### 远端 schema 不标准
-
-风险：`inputSchema` 缺失或不是 object。
-
-回退：缺失时降级为空 object schema；非 object 时包装为 object，避免注册阶段崩溃。
-
-### 工具名称包含非法字符
-
-风险：远端 MCP tool 名称可能不符合当前模型工具名限制。
-
-回退：对 server 和 tool 名做保守规范化，只保留字母、数字、下划线和短横线，并在冲突时跳过并记录诊断。
+- 估算不准：通过安全余量、保守默认窗口和 usage 锚点降低风险。
+- 摘要模型输出格式不稳定：解析失败算作摘要失败，不替换原历史。
+- provider 不支持工具禁用字段：不传 tools 仍能避免真实工具调用。
+- 历史压缩破坏工具关联：轻量归档保持 `tool_call_id`；重量摘要只压缩较早完整片段，尾部保留近期工具链。
+- 归档文件造成项目目录变脏：默认写入 `.monkeycode/context/`，后续可由用户或项目 `.gitignore` 管理；本功能不主动删除归档。
