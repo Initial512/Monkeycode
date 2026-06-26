@@ -1,528 +1,306 @@
-﻿# Skill 技能包系统 Tasks## 文件清单​
-​
-| 操作 | 文件 | 职责 |​
-|------|------|------|​
-| 新建 | `src/monkeycode/skills/__init__.py` | 导出 `Catalog` / `ActiveSkills` / `Executor` / `SkillSource` 等 |​
-| 新建 | `src/monkeycode/skills/types.py` | `SkillMeta` / `Skill` / `SkillSource` / `ToolSpec` / `ActiveEntry` |​
-| 新建 | `src/monkeycode/skills/parser.py` | `parse_skill_dir`, `parse_frontmatter_and_body`, `parse_tool_json` |​
-| 新建 | `tests/test_skills_parser.py` | 解析路径单测 |​
-| 新建 | `src/monkeycode/skills/catalog.py` | `Catalog`: `load / reload / get / list / names / validate_tools` |​
-| 新建 | `tests/test_skills_catalog.py` | 三层覆盖单测 |​
-| 新建 | `src/monkeycode/skills/active.py` | `ActiveSkills` 列表 |​
-| 新建 | `src/monkeycode/skills/render.py` | `render_body`（`$ARGUMENTS` + allowed_tools 提示） |​
-| 新建 | `src/monkeycode/skills/adapter.py` | `to_prompt_items` / `to_prompt_entries` |​
-| 新建 | `src/monkeycode/skills/install.py` | `install_from_url` + zip-slip 防护 |​
-| 新建 | `tests/test_skills_install.py` | zip-slip / 正常 zip 解压单测 |​
-| 新建 | `src/monkeycode/skills/executor.py` | `Executor.execute`（inline / fork 分支） |​
-| 新建 | `src/monkeycode/skills/builtin/__init__.py` | 空包标识，供 `importlib.resources` 寻址 |​
-| 新建 | `src/monkeycode/skills/builtin/commit/SKILL.md` | 内置 commit Skill |​
-| 新建 | `src/monkeycode/skills/builtin/review/SKILL.md` | 内置 review Skill |​
-| 新建 | `src/monkeycode/skills/builtin/test/SKILL.md` | 内置 test Skill |​
-| 修改 | `src/monkeycode/tool/registry.py` | `is_system` 标记 + `definitions_filtered` + `register_skill_tool` |​
-| 新建 | `src/monkeycode/tool/skill_tool.py` | `ToolSpec` 适配为 Tool 实现（asyncio subprocess） |​
-| 新建 | `src/monkeycode/tool/load_skill.py` | LoadSkill 工具实现 |​
-| 新建 | `src/monkeycode/tool/install_skill.py` | InstallSkill 工具实现 |​
-| 修改 | `src/monkeycode/prompt/modules.py` | active-skills → skills-catalog 槽位 |​
-| 修改 | `src/monkeycode/prompt/prompt.py` | `build_system_prompt` 增 catalog 参数 |​
-| 新建 | `src/monkeycode/prompt/skills_block.py` | `render_skills_catalog` / `render_active_skills_block` + 桥接类型 |​
-| 修改 | `tests/test_prompt.py` | 同步 `build_system_prompt` 签名变更 |​
-| 修改 | `src/monkeycode/command/ui.py` | UI Protocol 新增 4 方法 + NopUI 实现 |​
-| 修改 | `src/monkeycode/command/builtins.py` | 删 /review、改 `handle_clear`、加 /skill 注册 |​
-| 新建 | `src/monkeycode/command/builtin_skill.py` | `handle_skill`（KindLocal 列表输出） |​
-| 新建 | `src/monkeycode/command/skills.py` | `register_skills_as_commands` / `remove_skill_commands` |​
-| 修改 | `src/monkeycode/command/registry.py` | 按命令标记筛选移除入口 |​
-| 修改 | `src/monkeycode/agent/runtime.py` | `SessionRuntime.active_skills` 字段 |​
-| 修改 | `src/monkeycode/agent/agent.py` | `with_catalog` + `run()` 拼装 sys/env + `activate_skill`/`clear_active_skills` |​
-| 修改 | `src/monkeycode/tui/app.py` | App 持有 catalog/executor + 4 个 UI 方法实现 |​
-| 修改 | `src/monkeycode/cli.py` | 启动期接线 |​
-| 修改 | `pyproject.toml` | 增 `httpx` 依赖；hatch include `**/SKILL.md` 资源 |​
-​
-​
-## T1: skills 包数据结构**文件**：`src/monkeycode/skills/types.py`、`src/monkeycode/skills/__init__.py`​
-**依赖**：无​
-**步骤**：​
-1. 定义 `SkillSource(Enum)` 枚举：`BUILTIN / USER / PROJECT`，`value` 分别为 `"builtin" / "user" / "project"`，`__str__` 返回 `self.value`​
-2. 定义 `@dataclass class SkillMeta` 含 6 个字段（`name`、`description`、`allowed_tools: list[str]=field(default_factory=list)`、`mode: Literal["inline","fork"]="inline"`、`fork_context: Literal["none","recent","full"]="none"`、`model: str | None = None`）​
-3. 添加 `is_fork(self) -> bool` 方法（`self.mode == "fork"`）​
-4. 定义 `@dataclass class ToolSpec`（`name`、`description`、`input_schema: dict`、`command: list[str]`、`base_dir: Path`）​
-5. 定义 `@dataclass class Skill`（`meta`、`prompt_body`、`source_dir: Path`、`source: SkillSource`、`tool_specs: list[ToolSpec]`）​
-6. 定义 `@dataclass class ActiveEntry`（`name`、`body`）​
-7. `__init__.py` 暴露上述类型与后续 `Catalog` / `ActiveSkills` / `Executor`（占位 import，后续任务填充）​
-​
-**验证**：`python -c "from monkeycode.skills import SkillMeta, Skill, SkillSource"` 能 import；`ruff check src/monkeycode/skills/` 无告警。​
-​
-## T2: SKILL.md 与 tool.json 解析**文件**：`src/monkeycode/skills/parser.py`​
-**依赖**：T1，需要 `pyyaml`（已在 pyproject 依赖）​
-**步骤**：​
-1. `def parse_skill_dir(dir_path: Path, source: SkillSource) -> Skill`：​
-- 读 `<dir>/SKILL.md`，找不到抛 `FileNotFoundError(f"no SKILL.md in {dir_path}")`​
-- 调 `_parse_frontmatter_and_body(data)` → `(meta_dict, body)`​
-- `meta = SkillMeta(**meta_dict)`（用 `dataclasses.fields` 过滤未知键，或显式提取已知键）​
-- 校验 `meta.name` 匹配正则 `^[a-z][a-z0-9-]*$` 且长度 1-32​
-- 校验 `meta.description` 非空​
-- 校验 `meta.mode` 为 `""/"inline"/"fork"`；其它值改 `"inline"` 并 `warnings.warn(...)` 或 `print(..., file=sys.stderr)`​
-- 校验 `meta.fork_context` 为 `""/"none"/"recent"/"full"`​
-- 读 `<dir>/tool.json`（不存在则跳过），调 `_parse_tool_json` 解析 → `list[ToolSpec]`，`base_dir = dir_path.resolve()`​
-- 返回 `Skill(meta, body, dir_path.resolve(), source, tool_specs)`​
-2. `def _parse_frontmatter_and_body(data: str) -> tuple[dict, str]`：​
-- 校验起始是 `---\n`​
-- 找下一个 `---\n`，frontmatter = 两者之间，body = 之后​
-- `yaml.safe_load(frontmatter)` → dict​
-3. `def _parse_tool_json(data: bytes, base_dir: Path) -> list[ToolSpec]`：​
-- `json.loads` 一个 `{"tools": [{name, description, input_schema, command}, ...]}` 结构​
-- 校验每条 name 满足命名规则、command 非空​
-​
-**验证**：`python -c "from monkeycode.skills.parser import parse_skill_dir"` 通过；`ruff check` 无告警。​
-​
-## T3: 解析单测**文件**：`tests/test_skills_parser.py`​
-**依赖**：T2​
-**步骤**：​
-1. `test_parse_skill_dir_minimal`：用 `tmp_path` 写一个最简 SKILL.md（name+description），expect 解析成功​
-2. `test_parse_skill_dir_invalid_name`：name 含大写字母 expect `pytest.raises(ValueError)`​
-3. `test_parse_skill_dir_with_tool_json`：含合法 tool.json，expect `tool_specs` 解析到位​
-4. `test_parse_skill_dir_no_skill_md`：缺 SKILL.md 抛 `FileNotFoundError`
+# Hook 自动化规则系统 Tasks
 
-**验证**：`pytest tests/test_skills_parser.py -v`，所有用例通过。​
-​
-## T4: Catalog 三层加载与覆盖**文件**：`src/monkeycode/skills/catalog.py`​
-**依赖**：T1, T2​
-**步骤**：​
-1. 定义 `class Catalog`，成员：`_lock = threading.RLock()`、`_by_name: dict[str, Skill]`、`_order: list[str]`​
-2. `def __init__(self)` 构造空​
-3. `def register(self, s: Skill)`：加锁覆盖、维护 `_order` 不重复（覆盖时位置不变；新增时按 name 字典序插入或追加后排序）​
-4. `def get(self, name) -> Skill | None`：读锁​
-5. `def list(self) -> list[Skill]`：读锁，按 `_order` 输出​
-6. `def names(self) -> list[str]`：读锁​
-7. `@classmethod def load(cls, work_dir: Path) -> "Catalog"`：​
-- 构造空 catalog​
-- `_load_builtin_into(catalog)` → 通过 `importlib.resources` 加载（T5 完成 builtin 后接入；本任务先留一个 TODO 桩，跳过 builtin）​
-- `_load_dir_into(catalog, Path.home() / ".monkeycode" / "skills", SkillSource.USER)`​
-- `_load_dir_into(catalog, work_dir / ".monkeycode" / "skills", SkillSource.PROJECT)`​
-8. `def _load_dir_into(c: Catalog, base_dir: Path, source: SkillSource)`：​
-- `base_dir.is_dir() is False` 静默跳过​
-- 遍历直接子目录，每个调 `parse_skill_dir` 后 `c.register`；解析失败 `print(..., file=sys.stderr)` 跳过​
-9. `def reload(self, work_dir: Path) -> None`：构造新 catalog，原子替换内部 `_by_name`/`_order`​
-10. `@dataclass class ValidationIssue { skill_name: str; tool_name: str }`​
-11. `def validate_tools(self, reg: "ToolRegistry") -> list[ValidationIssue]`：遍历所有 skill 的 `allowed_tools`，逐项查 `reg.get`；未找到记录并 issue。**注意**：把 `load_skill` 与 `install_skill` 视为允许引用（与系统工具豁免逻辑一致）​
-​
-**验证**：`python -c "from monkeycode.skills.catalog import Catalog; print(Catalog().names())"` 通过；先不要在 `load` 中接入 builtin。​
-​
-## T5: 内置三个 Skill 的资源文件与 importlib.resources**文件**：​
-- `src/monkeycode/skills/builtin/__init__.py`​
-- `src/monkeycode/skills/builtin/commit/SKILL.md`​
-- `src/monkeycode/skills/builtin/review/SKILL.md`​
-- `src/monkeycode/skills/builtin/test/SKILL.md`​
-- `src/monkeycode/skills/embed_builtin.py`​
-- `pyproject.toml`（增 hatch include）​
-​
-**依赖**：T4​
-**步骤**：​
-1. 写三个 SKILL.md，frontmatter 内容：​
-- commit: `name=commit`, `description=分析 git diff 并生成规范的 commit`, `allowed_tools=[bash, read_file, grep]`, `mode=inline`​
-- review: `name=review`, `description=客观审查代码变更与潜在问题`, `allowed_tools=[read_file, grep, glob, bash]`, `mode=fork`, `fork_context=none`​
-- test: `name=test`, `description=运行项目测试并分析失败原因`, `allowed_tools=[bash, read_file, grep, glob]`, `mode=inline`​
-正文按 README 描述的 SOP 写：步骤、注意事项、`$ARGUMENTS` 占位符​
-2. 新建 `embed_builtin.py`：​
-```python​
-from importlib.resources import files​
-def _iter_builtin_skill_dirs():​
-base = files("monkeycode.skills.builtin")​
-for entry in base.iterdir():​
-if entry.is_dir() and entry.joinpath("SKILL.md").is_file():​
-yield entry​
-```​
-3. 实现 `def _load_builtin_into(c: Catalog) -> None`：​
-- 遍历 `_iter_builtin_skill_dirs()`​
-- 对每个把资源内容（SKILL.md，如有 `tool.json` / `references/`）写到 `Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "monkeycode" / "builtin-skills" / <name>/`​
-- 解压完后调 `parse_skill_dir(<cache_dir>, SkillSource.BUILTIN)` 加载​
-4. 在 `Catalog.load` 中调 `_load_builtin_into`​
-5. `pyproject.toml` 增加（hatch 后端）：​
-```toml​
-[tool.hatch.build.targets.wheel.force-include]​
-"src/monkeycode/skills/builtin" = "monkeycode/skills/builtin"​
-```​
-或在 `[tool.hatch.build]` 段配 `include = ["src/monkeycode/skills/builtin/**/SKILL.md", ...]` 保证资源进 wheel​
-​
-**验证**：​
-- `python -c "from monkeycode.skills.catalog import Catalog; from pathlib import Path; print(Catalog.load(Path('.')).names())"` 输出 `['commit', 'review', 'test']`（字典序）​
-- `uv build` 后 `unzip -l dist/monkeycode-*.whl | grep SKILL.md` 能看到三条
-## T6: Catalog 单测**文件**：`tests/test_skills_catalog.py`​
-**依赖**：T4, T5​
-**步骤**：​
-1. `test_load_catalog_builtin_only`：用空 `tmp_path` 当 work_dir 跑 `Catalog.load`，期望 `names() == ['commit', 'review', 'test']`​
-2. `test_load_catalog_user_override`：在 `monkeypatch.setenv('HOME', str(tmp_home))` 下放 `commit` 目录，期望该目录的 description 覆盖 builtin​
-3. `test_load_catalog_project_override`：在 `tmp_work_dir/.monkeycode/skills` 放 `commit` 目录，期望覆盖 user​
-4. `test_validate_tools_missing_tool`：定义一个 skill 用 `NotExist` 工具，期望返回 1 个 issue​
-​
-**验证**：`pytest tests/test_skills_catalog.py -v`，全部通过。​
-​
-## T7: ActiveSkills 列表**文件**：`src/monkeycode/skills/active.py`​
-**依赖**：T1​
-**步骤**：​
-1. 定义 `class ActiveSkills`，成员 `_lock = threading.Lock()`、`_entries: list[ActiveEntry]`、`_index: dict[str, int]`​
-2. `def __init__(self)` 初始化空​
-3. `def activate(self, name: str, body: str) -> None`：加锁；若 name 已存在则更新 body（保持位置不变）；否则追加​
-4. `def clear(self) -> None`：加锁清空两个字段​
-5. `def snapshot(self) -> list[ActiveEntry]`：加锁拷贝（list + 元素）​
-6. `def names(self) -> list[str]`​
-​
-**验证**：写一个简单单测覆盖 `activate/clear/snapshot` 路径，`pytest tests/test_skills_active.py` 通过。​
-​
-## T8: Render 渲染**文件**：`src/monkeycode/skills/render.py`​
-**依赖**：T1​
-**步骤**：​
-1. `def render_body(s: Skill, args: str) -> str`：​
-- `body = s.prompt_body`​
-- 若 `len(s.meta.allowed_tools) > 0`：在 body 前插入"建议工具"提示行（格式见 plan.md F27），用 `\n\n---\n\n` 分隔​
-- 若 `"$ARGUMENTS" in body`: `body = body.replace("$ARGUMENTS", args)`​
-- 否则若 `args.strip() != ""`: `body += "\n\n## User Request\n\n" + args`​
-- 返回 body​
-2. 单测：覆盖 4 种组合（有/无 placeholder × 有/无 args）​
-​
-**验证**：`pytest tests/test_skills_render.py -v` 通过。​
-​
-## T9: prompt 包适配器**文件**：`src/monkeycode/skills/adapter.py`​
-**依赖**：T4, T7​
-**步骤**：​
-1. 在 skills 包定义 `@dataclass(frozen=True) class PromptItem(name, description)` 与 `@dataclass(frozen=True) class PromptEntry(name, body)`（避免反向依赖 prompt 包）​
-2. `def catalog_to_prompt_items(c: Catalog) -> list[PromptItem]`：按 `_order` 输出​
-3. `def active_to_prompt_entries(a: ActiveSkills) -> list[PromptEntry]`：按 `snapshot` 顺序输出​
-​
-**验证**：`ruff check src/monkeycode/skills/` 无告警。​
-​
-## T10: prompt 模块槽位重命名**文件**：`src/monkeycode/prompt/modules.py`​
-**依赖**：无​
-**步骤**：​
-1. 把 `PRIO_ACTIVE_SKILLS = 90` 重命名为 `PRIO_SKILLS_CATALOG = 90`​
-2. `optional_modules(instructions, memory)` 改签名为 `optional_modules(instructions, memory, skills_catalog)`​
-3. 模块名由 `"active-skills"` 改为 `"skills-catalog"`，content 取 `skills_catalog` 参数​
-​
-**验证**：`ruff check src/monkeycode/prompt/modules.py` 通过；`prompt.py` 调用处的报错留到 T12 修复。​
-​
-## T11: prompt 新增 Skill 渲染函数**文件**：`src/monkeycode/prompt/skills_block.py`
-**依赖**：T10​
-**步骤**：​
-1. 定义 `@dataclass(frozen=True) class SkillCatalogItem(name, description)` 与 `@dataclass(frozen=True) class ActiveSkillEntry(name, body)`​
-2. `def render_skills_catalog(items: list[SkillCatalogItem]) -> str`：items 空返回 `""`；否则输出：​
-```​
-## Available Skills​
-​
-- <name>: <description>​
-...​
-​
-Call the LoadSkill tool with {"name": "<skill_name>"} to activate a skill's full SOP and specialized tools before executing it.​
-```​
-3. `def render_active_skills_block(entries: list[ActiveSkillEntry]) -> str`：entries 空返回 `""`；否则输出：​
-```​
-## Active Skills​
-​
-### Skill: <name>​
-​
-<body>​
-​
-### Skill: <name>​
-​
-<body>​
-```​
-​
-**验证**：`python -c "from monkeycode.prompt.skills_block import render_skills_catalog; print(render_skills_catalog([]))"` 输出空串。​
-​
-## T12: build_system_prompt 签名更新**文件**：`src/monkeycode/prompt/prompt.py`​
-**依赖**：T10, T11​
-**步骤**：​
-1. `build_system_prompt(instructions, memory)` 改为 `build_system_prompt(instructions, memory, skills_catalog)`​
-2. 内部把第三参数传给 `optional_modules`​
-​
-**验证**：`python -c "import monkeycode.prompt"` 通过；`ruff check src/monkeycode/prompt/` 通过。​
-​
-## T13: prompt 单测同步**文件**：`tests/test_prompt.py`​
-**依赖**：T12​
-**步骤**：​
-1. 所有 `build_system_prompt(X, Y)` 调用替换为 `build_system_prompt(X, Y, "")`（或必要场景传入非空 catalog 文本，新增 1 个用例覆盖）​
-2. 新增 `test_render_skills_catalog_non_empty / _empty` 与 `test_render_active_skills_block_non_empty / _empty`​
-​
-**验证**：`pytest tests/test_prompt.py -v`，全部通过。​
-​
-## T14: ToolRegistry 系统工具支持**文件**：`src/monkeycode/tool/registry.py` + 内置 6 工具与 MCP 工具​
-**依赖**：无​
-**步骤**：​
-1. `Tool` Protocol 新增 `is_system: bool` 属性（也可用 `@property`，默认 False）；6 个内置工具与 MCP 适配器各加一行 `is_system: bool = False`（dataclass 字段）或 `@property def is_system(self): return False`​
-2. `Registry.definitions_filtered(allowed: list[str]) -> list[ToolDefinition]`：按 order 遍历，name 在 allowed 集合内 OR `tool.is_system` 为 True 时纳入​
-3. `Registry.register_skill_tool(t: Tool) -> None` —— 重复名静默覆盖（不维护 order 中重名）​
-​
-**验证**：`pytest tests/test_tool_registry.py -v`（如已有）通过；原 6 个工具与 MCP 适配编译通过。​
-​
-## T15: ToolSpec 适配为 Tool**文件**：`src/monkeycode/tool/skill_tool.py`
-**依赖**：T1, T14
-**步骤**：​
-1. 定义 `def new_skill_tool(name: str, description: str, input_schema: dict, command: list[str], base_dir: Path) -> Tool`：​
-- 返回一个实现了 Tool 协议的对象​
-- `name / description / parameters / read_only(False) / is_system(False)` / `async def execute(...)`​
-- `execute`：用 `json.dumps(args).encode()` 作为 stdin；`asyncio.create_subprocess_exec(*command, cwd=base_dir, stdin=PIPE, stdout=PIPE, stderr=PIPE)`；`asyncio.wait_for(proc.communicate(input=...), timeout=30)`；读 stdout 当结果文本；`returncode != 0` 视失败​
-2. 因 tool 包不应反向依赖 skills 包，这里把 `ToolSpec` 字段直接打散到工厂函数参数​
-​
-**验证**：写最小单测，模拟一个 `echo "ok"` 的 shell 脚本，验证 `await execute(...)` 返回 "ok"。​
-​
-## T16: LoadSkill 工具**文件**：`src/monkeycode/tool/load_skill.py`​
-**依赖**：T4, T7, T14, T15​
-**步骤**：​
-1. 定义 `class LoadSkillTool` 接受 `catalog`、`active`、`registry` 三个字段​
-2. `name = "load_skill"`，`description` 写明用途​
-3. `parameters` 返回 `{"type":"object","properties":{"name":{"type":"string","description":"Skill name to activate"}},"required":["name"]}`​
-4. `read_only` 属性返回 `True`（只动 Agent 自己状态，无外部副作用）；`is_system` 返回 `True`​
-5. `async def execute(self, ctx, args: dict) -> ToolResult`：​
-- `name = args["name"]`​
-- `skill = self.catalog.get(name)`；不存在返回 `ToolResult(text=f"unknown skill: {name}", is_error=True)`​
-- 从磁盘 `<skill.source_dir>/SKILL.md` 重读，更新 body；失败回退到 `skill.prompt_body` 并打 warning​
-- `self.active.activate(skill.meta.name, fresh_body)`​
-- 注册 `skill.tool_specs`：`self.registry.register_skill_tool(new_skill_tool(...))`​
-- 返回 `ToolResult(text=f"Skill {name} activated. SOP pinned to env context. {len(skill.tool_specs)} specialized tools registered.")`​
-​
-**验证**：`ruff check src/monkeycode/tool/load_skill.py` 无告警；`pytest tests/test_tool_load_skill.py` 通过基础用例。​
-​
-## T17: InstallSkill 工具**文件**：`src/monkeycode/tool/install_skill.py`​
-**依赖**：T18​
-**步骤**：​
-1. 定义 `class InstallSkillTool` 接受 `catalog`、`work_dir` 两个字段​
-2. `name = "install_skill"`，`description` 写明用途与限制​
-3. `parameters`：`{"type":"object","properties":{"source":{"type":"string","description":"URL of a Skill zip"}},"required":["source"]}`​
-4. `read_only = False`；`is_system = False`（受权限模式约束）​
-5. `async def execute(...)`：`await install_from_url(args["source"], self.catalog, self.work_dir)`，返回成功消息 `Skill <name> installed to ~/.monkeycode/skills/<name>.`​
-​
-**验证**：`ruff check` 通过；本工具的功能在 T18 跑完后再做集成测试。​
-​
-## T18: install_from_url 与 zip-slip 防护**文件**：`src/monkeycode/skills/install.py`​
-**依赖**：T4​
-**步骤**：​
-1. `async def install_from_url(source: str, catalog: Catalog, work_dir: Path) -> str`：​
-- `async with httpx.AsyncClient(timeout=60.0) as client:` 流式下载到 `tempfile.NamedTemporaryFile`，累计 byte 数 >50MB 抛 `ValueError("zip too large")`​
-- `zipfile.ZipFile(tmp.name)` 打开​
-- 计算顶层目录名 = 所有条目共同前缀的第一段；校验匹配 `^[a-z][a-z0-9-]*$`​
-- 遍历条目：​
-- 拒绝 `..` in `Path(name).parts`​
-- 拒绝 `Path(name).is_absolute()`​
-- 拒绝 symlink：`zip_info.external_attr >> 16 & 0o170000 == 0o120000`​
-- 解压到 `Path.home() / ".monkeycode" / "skills" / <top_dir>/`（用 `ZipFile.extract`，但要事先校验绝对路径未逃逸）​
-- 调 `catalog.reload(work_dir)`​
-- 返回 `top_dir`​
-2. 单测 `test_install_from_url_zip_slip`：构造恶意 zip 含 `../../bad`，期望 `ValueError` 含 "unsafe path"​
-3. 单测 `test_install_from_url_happy`：用 `pytest-httpserver` 或 `aiohttp.test_utils` 起一个返回正常 zip 的 server，期望 `catalog.get(top_dir)` 在调用后能拿到​
-​
-**验证**：`pytest tests/test_skills_install.py -v` 通过。​
-​
-## T19: Skill Executor (inline + fork)**文件**：`src/monkeycode/skills/executor.py`
-**依赖**：T7, T8, T14​
-**步骤**：​
-1. 定义 `class Executor` 持有 `catalog`、`active`、`registry`、`provider`、`eng`、`version`、`runtime`​
-2. `def __init__(...)` 构造​
-3. `async def execute(self, ctx, ui, name: str, args: str) -> None`：​
-- `skill = self.catalog.get(name)`；为 None → `ui.error(f"skill not found: {name}")`，返回​
-- 重读 SKILL.md 更新 body（失败回退）​
-- `rendered = render_body(skill, args)`​
-- if `not skill.meta.is_fork()`: `await ui.inject_and_send(f"/{name}", rendered)`；返回​
-- else (fork)：​
-- 构造子 Conversation：按 `fork_context`（`"none"` / `"recent"` / `"full"`）​
-- none: 仅 user 消息 = rendered​
-- recent: 调 `ui.recent_messages(5)`（新增 UI 方法）拷贝再追加 user 消息​
-- full: 暂用 recent 行为 + warning（`fork_context=full` 留个 TODO 后续 compact 摘要管道接入）。或本期实现简单版：复制 `ui.all_messages()` 用 ch09 现成的 compactor 压缩（如果改动太大，按 recent 行为兜底，并 stderr warning 提示用户）。**本期决议**：full 与 recent 等价处理，并打 warning，留待 ch12+ 真正接入​
-- 选 provider：默认 `self.provider`；`skill.meta.model` 非空时 `llm.new_provider(model)` 重新构造（cli 已有相同代码可复用）​
-- 子 registry 通过 `self.registry.definitions_filtered(skill.meta.allowed_tools)` → 但 `run()` 内部用的还是 `self.registry`；我们把过滤前置：用 `agent.with_filtered_registry(allowed: list[str])` 选项（新增）让子 Agent 在选 defs 时调 filtered​
-- **简化方案**：本期 fork Agent 直接 `agent.create(prov, self.registry, self.version, self.eng, runtime=fork_runtime)`，不做工具过滤（与 inline 模式一致，靠 SOP 提示约束）。这与 spec F28 中"按 allowed_tools 过滤工具集"相违；选简单实现并在 plan/spec 中记录此简化项​
-- **回到决议**：本期 fork Agent 用 `self.registry.definitions_filtered(...)` 的封装版（通过 `agent.with_filtered_registry` 选项），保持 fork 模式真过滤的 spec 承诺​
-- 起子 Conversation：`fork_conv = Conversation.new()`；填入构造好的初始消息​
-- `fork_agent = agent.create(provider, self.registry, self.version, self.eng, runtime=fork_runtime, allowed_tools=skill.meta.allowed_tools)`​
-- 起一条 `await fork_agent.run(ctx, fork_conv, permission.Mode.DEFAULT)`，遍历异步事件流；累积 usage、提取最终 assistant text；最大 25 轮兜底​
-- usage 累加到主 runtime​
-- `final_text = 末尾 assistant 文本`；若失败：`f"[skill {name} failed: {reason}]"`​
-- `await ui.append_assistant_message(final_text)`​
-4. 新增 `agent.with_filtered_registry(allowed: list[str])` 选项；在 `run()` 的 defs 选取处，若 allowed 非空，调 `self.registry.definitions_filtered(allowed)` 代替 `self.registry.definitions()`​
-​
-**验证**：`pytest tests/test_skills_executor.py -v`（mock provider + ui）；后续端到端 tmux 跑通 `/review`。​
-​
-## T20: command UI Protocol 扩展**文件**：`src/monkeycode/command/ui.py`​
-**依赖**：无（在 T19 前可独立完成）​
-**步骤**：​
-1. UI Protocol 新增 5 个方法：​
-```python​
-def list_catalog_skills(self) -> list[SkillSummary]: ...​
-def list_active_skills(self) -> list[str]: ...​
-def clear_active_skills(self) -> None: ...​
-async def append_assistant_message(self, text: str) -> None: ...​
-def recent_messages(self, n: int) -> list[Message]: ... # fork ForkContext=recent 用​
-def all_messages(self) -> list[Message]: ... # fork ForkContext=full 用​
-```​
-2. 定义 `@dataclass class SkillSummary(name, description, source, mode)`（放在 command 包，避免 skills 依赖 command）​
-3. `NopUI` 提供零值实现：`list_catalog_skills→[]`；`list_active_skills→[]`；`clear_active_skills→no-op`；`append_assistant_message→no-op`；`recent_messages→[]`；`all_messages→[]`​
-​
-**验证**：`ruff check src/monkeycode/command/` 通过；`pytest tests/test_command_ui.py` 通过。​
-​
-## T21: command/builtins.py 改动**文件**：`src/monkeycode/command/builtins.py`
-**依赖**：T20​
-**步骤**：​
-1. 删除 `name="review"` 的整段 `reg.register` 块（与对应的 `handle_review` 函数文件——如有，标记 TODO 或一并清理）​
-2. 修改 `handle_clear`：在 `await ui.clear_and_new_session()` 之后追加一行 `ui.clear_active_skills()`​
-3. 新增 `reg.register` 块：​
-```python​
-reg.register(Command(​
-name="skill", description="列出已加载的 Skill",​
-kind=CommandKind.LOCAL, handler=handle_skill,​
-))​
-```​
-​
-**验证**：`pytest tests/test_command.py -v` 通过；如果有 review 单测，要么更新要么删除。​
-​​
-## T22: handle_skill 实现**文件**：`src/monkeycode/command/builtin_skill.py`​
-**依赖**：T20​
-**步骤**：​
-1. `async def handle_skill(ctx, ui) -> None`：​
-- `skills = ui.list_catalog_skills()`​
-- 空时 `ui.println("No skills loaded.")`​
-- 否则：​
-- 先 `ui.println(f"Available skills ({len(skills)}):")`​
-- 再按 name 字典序逐条 `ui.println(f" /{name:<20} {description}")`（每条独立 println 避免 notice_block 多行渲染产生空白）​
-- 末尾 `ui.println("Type /<skill-name> to invoke a skill.")`​
-- 不展示 source / mode 元信息——本期保持精简，开发者需要时直接读 SKILL.md​
-​
-**验证**：`pytest tests/test_command_builtin_skill.py`（如果新增了相应单测）。​
-​
-## T23: register_skills_as_commands**文件**：`src/monkeycode/command/skills.py`​
-**依赖**：T20, T22​
-**步骤**：​
-1. 定义命令的 meta 标记机制：在 `Command` dataclass 新增字段 `is_skill: bool = False`（也可单独维护一个 set，但加字段最简）。修改 ch10 `command.py` 中 `Command` 数据类增加这个字段​
-2. `def register_skills_as_commands(reg, items: list[SkillSummary], executor: SkillRunner)`：​
-- `SkillRunner` Protocol：`async def execute(ctx, ui, name, args) -> None`​
-- 遍历 items，每个 register 一个 `Command(name=item.name, description=item.description + " [skill]", kind=CommandKind.PROMPT, is_skill=True, handler=...)`​
-- 用 `functools.partial(_run_skill, executor=executor, name=item.name)` 或 `lambda _ctx, _ui, _name=item.name: executor.execute(_ctx, _ui, _name, "")` **显式绑定 name**（Python 闭包变量是后期绑定，循环里必须用默认参数或 partial 拷贝）​
-3. `def remove_skill_commands(reg) -> None`：遍历 reg 内部 dict，删除 `is_skill=True` 的条目​
-​
-注：Registry 内部存储要支持 iter/del 操作；可能需要扩展 ch10 的 `registry.py`（T24）。​
-​
-**验证**：`pytest tests/test_command_skills.py` 通过。​
-​
-## T24: command.Registry 删除 API**文件**：`src/monkeycode/command/registry.py`​
-**依赖**：T23​
-**步骤**：​
-1. 检查 ch10 现有 Registry 是否暴露足够 API；如未提供按条件删除，新增：​
-- `def remove_if(self, pred: Callable[[Command], bool]) -> None`：按谓词删除（同时清 `_by_name` + `_by_alias` + list 序）​
-2. 在 `remove_skill_commands` 中调 `reg.remove_if(lambda c: c.is_skill)`​
-​
-**验证**：`pytest tests/test_command_registry.py -v` 通过。​
-​
-## T25: SessionRuntime active_skills 字段**文件**：`src/monkeycode/agent/runtime.py`​
-**依赖**：T7​
-**步骤**：​
-1. `SessionRuntime` 增加字段 `active_skills: ActiveSkills`​
-2. `new_session_runtime()` 初始化 `active_skills=ActiveSkills()`​
-3. `reset_for_new_session` 增加一行 `if self.active_skills is not None: self.active_skills.clear()`​
-4. 由于 agent 包反向引入 skills 包会有依赖循环（`skills.Executor` 依赖 `agent.SessionRuntime`）；解决方法：把 `ActiveSkills` 类型放到 agent 包下；或定义在 skills 包，agent 包 import 它（agent 已可以 import skills 包，没有循环——只要 skills 包不 import agent 包）。为简单起见，`Executor` 需要的 runtime 字段单独通过函数参数传递，不直接 import `agent.SessionRuntime`；让 `skills.Executor` 持有 `ActiveSkills` 而非 `SessionRuntime`​
-​
-**重新设计**：​
-- skills 包不 import agent​
-- `agent.SessionRuntime` 持有 `active_skills: ActiveSkills` 字段​
-- `skills.Executor` 通过 `ActiveSkills` 操作激活态（不直接持有 `SessionRuntime`）​
-​
-**验证**：`python -c "from monkeycode.agent.runtime import SessionRuntime"` 通过。​
-​
-## T26: Agent 拼装 sys / env 改动**文件**：`src/monkeycode/agent/agent.py`
-**依赖**：T9, T12, T25​
-**步骤**：​
-1. 新增 `with_catalog(c: Catalog) -> AgentOption`：设置 `self._catalog`​
-2. 新增 `with_filtered_registry(allowed: list[str]) -> AgentOption`：设置 `self._allowed_tools`​
-3. Agent 增加字段：`_catalog: Catalog | None`、`_allowed_tools: list[str] | None`​
-4. 新增方法 `def activate_skill(self, name, body)`，调 `self._runtime.active_skills.activate(...)`​
-5. 新增方法 `def clear_active_skills(self)`​
-6. `run()` 内每轮重建：​
-```python​
-catalog_text = ""​
-if self._catalog is not None:​
-items = [SkillCatalogItem(p.name, p.description) for p in catalog_to_prompt_items(self._catalog)]​
-catalog_text = prompt.render_skills_catalog(items)​
-sys = prompt.build_system_prompt(self._instruction_text, self._memory_text, catalog_text)​
-​
-env_base = prompt.gather_environment(...).render()​
-env_skills = ""​
-if self._runtime is not None and self._runtime.active_skills is not None:​
-entries = [ActiveSkillEntry(e.name, e.body) for e in active_to_prompt_entries(self._runtime.active_skills)]​
-env_skills = prompt.render_active_skills_block(entries)​
-env_text = env_base​
-if env_skills:​
-env_text += "\n\n" + env_skills​
-```​
-7. defs 选择：​
-```python​
-defs = self._registry.definitions()​
-if mode == permission.Mode.PLAN:​
-defs = self._registry.read_only_definitions()​
-if self._allowed_tools:​
-defs = self._registry.definitions_filtered(self._allowed_tools)​
-```​
-​
-**验证**：`pytest tests/test_agent.py -v` 通过；既有单测通过。​
-​
-## T27: TUI App 与 UI 实现**文件**：`src/monkeycode/tui/app.py` + 相关​
-**依赖**：T20, T25​
-**步骤**：​
-1. `App` 持有 `catalog: Catalog`、`executor: Executor`​
-2. `create_app` 工厂接受 catalog/executor 参数​
-3. 实现 UI Protocol 的新方法：​
-- `list_catalog_skills()`：从 catalog 转换​
-- `list_active_skills()`：从 `runtime.active_skills.names()`​
-- `clear_active_skills()`：`runtime.active_skills.clear()`​
-- `append_assistant_message(text)`：追加到当前 conversation 与会话存档​
-- `recent_messages(n) / all_messages()`：从当前 conversation 取​
-4. 注意：`UI.inject_and_send` 已有，不重写​
-​
-**验证**：`pytest tests/test_tui.py` 通过；`python -m monkeycode` 能起来。​
-​
-## T28: src/monkeycode/cli.py 接线**文件**：`src/monkeycode/cli.py`
-**依赖**：T1-T27​
-**步骤**：​
-1. `from monkeycode.skills import Catalog, ActiveSkills, Executor`​
-2. 构造 `catalog = Catalog.load(work_dir)`​
-3. 构造 `ActiveSkills` 后 attach 到 `SessionRuntime`​
-4. 注册 `LoadSkillTool` / `InstallSkillTool` 到 `ToolRegistry`​
-5. 调 `issues = catalog.validate_tools(tool_reg)`；遍历 issues 打 stderr 并把不合格 skill 从 catalog 移除​
-6. 构造 `executor = Executor(catalog, active_skills, tool_reg, provider, eng, version, ...)`​
-7. 调 `command.register_builtins(cmd_reg)`（已有，删 `/review` 后内置 11 条）​
-8. 调 `command.register_skills_as_commands(cmd_reg, catalog 转换的 summary, executor)`​
-9. `tui.create_app(... catalog, executor)`​
-10. Agent 构造时附 `agent.with_catalog(catalog)`​
-​
-**验证**：`python -m monkeycode` 全包跑起来；`ruff check src/monkeycode/` 无新增告警。​
-​
-## T29: 启动冒烟**文件**：无​
-**依赖**：T28​
-**步骤**：​
-1. 在 tmux 内：`python -m monkeycode`，期望启动 banner 正常、状态栏正常​
-2. 键入 `/help`，期望输出含 `/skill` 行、不含独立 `/review` 行、含 `/commit [skill]` `/review [skill]` `/test [skill]` 三行​
-3. 键入 `/skill`，期望输出三行（commit/review/test，source=builtin）​
-4. ctrl+c 退出​
-​
-**验证**：观察输出符合上述期望；任何异常或缺失都修正后重测。​
-​
-## T30: 端到端验证场景​
-​
-按 checklist.md 中端到端场景章节，在 tmux 里实跑全套流程。​
-​
-## 执行顺序​
-​
-```​
-T1 → T2 → T3​
-→ T4 (依赖 T1,T2) → T5 (依赖 T4) → T6 (依赖 T4,T5)​
-→ T7 (依赖 T1) → T8 (依赖 T1) → T9 (依赖 T4,T7)​
-​
-T10 → T11 (依赖 T10) → T12 (依赖 T10,T11) → T13 (依赖 T12)​
-​
-T14 → T15 (依赖 T1,T14) → T16 (依赖 T4,T7,T14,T15) → T17 (依赖 T18)​
-T18 (依赖 T4)​
-​
-T20 → T21 (依赖 T20) → T22 (依赖 T20) → T23 (依赖 T20,T22) → T24 (依赖 T23)​
-​
-T25 (依赖 T7) → T26 (依赖 T9,T12,T25) → T27 (依赖 T20,T25)​
-​
-T19 (依赖 T7,T8,T14) → T28 (依赖 T1-T27)​
-​
-T29 (依赖 T28) → T30​
-```​
-​
-可并行：T1-T9 内部链；T10-T13 链；T14-T18 链；T20-T24 链 —— 这四条链彼此独立直到 T25 起开始合流。但本期由单一会话顺序执行，避免合并冲突。
+## 文件清单
+
+| 操作 | 文件 | 职责 |
+| --- | --- | --- |
+| 新建 | `monkeycode/hooks/__init__.py` | 导出 Hook 子系统公开类型和加载入口 |
+| 新建 | `monkeycode/hooks/types.py` | Hook 事件、规则、条件、动作、执行控制、派发结果的数据结构 |
+| 新建 | `monkeycode/hooks/matcher.py` | exact、glob、regex、negative 条件匹配与字段路径读取 |
+| 新建 | `monkeycode/hooks/config.py` | 三层 YAML 配置加载、规则解析、集中校验、validation issues |
+| 新建 | `monkeycode/hooks/logging.py` | Hook 日志、敏感字段脱敏、后台任务结果记录 |
+| 新建 | `monkeycode/hooks/actions.py` | command、prompt、http、subagent 四类动作执行 |
+| 新建 | `monkeycode/hooks/engine.py` | HookEngine、once 标记、Prompt 缓冲区、事件派发、工具拦截决策 |
+| 修改 | `monkeycode/permissions.py` | 复用 Hook matcher 的 exact/glob 基础能力，保持现有权限行为不变 |
+| 修改 | `monkeycode/tool_scheduler.py` | 接入 `tool.before`、`tool.after`、`tool.error`，支持拦截合成 `ToolResult` |
+| 修改 | `monkeycode/agent.py` | 接入轮次级、消息级、Prompt 构建前后和上下文压缩事件 |
+| 修改 | `monkeycode/tui.py` | 接入会话开始、结束、清空、恢复事件 |
+| 修改 | `monkeycode/cli.py` | 启动期加载 Hook 配置，构造并传递 HookEngine |
+| 修改 | `monkeycode/context.py` | 如压缩入口更适合放在 ContextManager，则接入压缩前后事件 |
+| 修改 | `README.md` | 增加 Hook YAML 配置、事件名、动作类型和拦截示例 |
+| 新建 | `tests/test_hooks_matcher.py` | 条件匹配单测 |
+| 新建 | `tests/test_hooks_config.py` | YAML 加载和校验单测 |
+| 新建 | `tests/test_hooks_actions.py` | 动作执行、超时、HTTP、subagent 占位、脱敏日志单测 |
+| 新建 | `tests/test_hooks_engine.py` | dispatch、once、Prompt buffer、background、失败容错单测 |
+| 新建 | `tests/test_hooks_integration.py` | Agent、ToolScheduler、Prompt 注入、工具拦截集成测试 |
+
+## T1: Hook 数据结构和事件名
+
+**文件**：`monkeycode/hooks/types.py`、`monkeycode/hooks/__init__.py`
+
+**依赖**：无
+
+**步骤**：
+
+1. 定义支持的事件名常量或枚举，覆盖 `session.started`、`session.ended`、`session.resumed`、`session.cleared`、`turn.started`、`turn.completed`、`turn.error`、`message.user_received`、`message.assistant_completed`、`message.prompt_before_build`、`message.prompt_after_build`、`tool.before`、`tool.after`、`tool.error`、`system.config_loaded`、`system.hooks_loaded`、`system.context_before_compact`、`system.context_after_compact`。
+2. 定义 `HookRule`、`HookCondition`、`HookMatchClause`、`HookActionSpec`、`HookExecutionControl`、`HookEventContext`。
+3. 定义 `HookActionResult`、`HookDispatchResult`、`HookToolDecision`，其中 `HookToolDecision` 提供 allow/block 两类结果。
+4. `HookEventContext` 提供只读字段映射，后续 matcher 使用点号路径读取。
+5. `__init__.py` 导出本任务新增的公开类型。
+
+**验证**：运行 `python -c "from monkeycode.hooks import HookRule, HookEventContext, HookToolDecision"`，导入成功。
+
+## T2: 条件匹配器和权限匹配复用
+
+**文件**：`monkeycode/hooks/matcher.py`、`monkeycode/permissions.py`、`tests/test_hooks_matcher.py`、必要时更新 `tests/test_permissions.py`
+
+**依赖**：T1
+
+**步骤**：
+
+1. 实现字段路径读取：支持从 dict、dataclass、普通对象中读取 `tool.arguments.command` 这类点号路径。
+2. 实现 `exact`、`glob`、`regex` 三种正向匹配。
+3. 实现 `negate: true` 的反向匹配语义。
+4. 实现 `match_condition(condition, context)`，只允许 `all` 或 `any`，字段缺失按不匹配处理。
+5. 从 `permissions.py` 中抽取或改用共享的 exact/glob 匹配纯函数，确保权限规则原有精确和 glob 行为不变。
+6. 增加 matcher 单测覆盖 exact、glob、regex、negative、字段缺失、all、any。
+7. 补跑现有权限测试，确认权限行为没有回归。
+
+**验证**：运行 `python -m pytest tests/test_hooks_matcher.py tests/test_permissions.py tests/test_permission_rules.py -v`。
+
+## T3: YAML 配置加载和集中校验
+
+**文件**：`monkeycode/hooks/config.py`、`tests/test_hooks_config.py`
+
+**依赖**：T1, T2
+
+**步骤**：
+
+1. 实现默认路径：`~/.monkeycode/hooks.yaml`、`<workspace>/monkeycode.hooks.yaml`、`<workspace>/.monkeycode/hooks.local.yaml`。
+2. 解析顶层 `hooks:` 列表；空文件、缺失文件和空列表都返回空配置。
+3. 校验每条规则必须包含 `event` 和 `action`。
+4. 校验事件名在 T1 支持列表内，动作类型只允许 `command`、`prompt`、`http`、`subagent`。
+5. 校验 `if` 中不能同时声明 `all` 和 `any`，正则必须能预编译，字段名和 match 类型必须合法。
+6. 校验 `control.once`、`control.background`、`control.timeout_seconds` 的类型和值。
+7. 校验 `prompt` 动作的 `target: tool_result` 只允许用于 `tool.before`，且不允许 `background: true`。
+8. 单条规则失败时记录 validation issue 并跳过，其它规则继续加载。
+9. 整个 YAML 文件无法读取或无法解析时记录文件级 validation issue，并继续加载其它层级。
+10. 保持规则顺序为用户级、项目级、本地级，同一文件内按声明顺序。
+
+**验证**：运行 `python -m pytest tests/test_hooks_config.py -v`，覆盖合法规则、缺字段、非法事件、非法动作、all/any 混用、异步拦截非法、坏正则、三层加载顺序。
+
+## T4: Hook 日志和敏感字段脱敏
+
+**文件**：`monkeycode/hooks/logging.py`、`tests/test_hooks_actions.py`
+
+**依赖**：T1
+
+**步骤**：
+
+1. 实现统一日志函数，记录 event、rule id、source path、action type、duration、status、reason。
+2. 实现递归脱敏，对 `Authorization`、`api_key`、`token`、`password`、`secret` 等 key 的值替换为 `***REDACTED***`。
+3. 提供后台动作完成/失败的日志入口。
+4. 日志异常本身不得向外抛出。
+
+**验证**：运行 `python -m pytest tests/test_hooks_actions.py -k redaction -v`，确认敏感值不会出现在日志文本中。
+
+## T5: command、prompt、subagent 动作执行
+
+**文件**：`monkeycode/hooks/actions.py`、`tests/test_hooks_actions.py`
+
+**依赖**：T1, T4
+
+**步骤**：
+
+1. 实现 `prompt` 动作：读取 `content` 和 `target`，生成 `HookActionResult`；`target` 默认 `next_prompt`。
+2. 实现 `prompt target: tool_result`：返回可被 `HookEngine` 转换为工具拦截的结果，要求拒绝原因可读。
+3. 实现 `subagent` 动作：不启动真实子 Agent，只返回明确的“尚未接入真实运行”结果。
+4. 实现 `command` 动作：复用现有 `run_command` 工具执行声明式命令，保留 stdout、stderr、exit code、timeout、duration。
+5. `command` 动作失败、超时或抛异常时返回失败动作结果，但不抛出到 Agent 主流程。
+
+**验证**：运行 `python -m pytest tests/test_hooks_actions.py -k "prompt or subagent or command" -v`，覆盖普通注入、工具拦截结果、命令成功、命令失败、命令超时。
+
+## T6: HTTP 动作执行
+
+**文件**：`monkeycode/hooks/actions.py`、`tests/test_hooks_actions.py`
+
+**依赖**：T5
+
+**步骤**：
+
+1. 使用标准库或项目已有 HTTP 客户端实现同步 HTTP 请求。
+2. 支持声明 `method`、`url`、`headers`、`body`。
+3. 记录响应状态码、响应摘要和失败原因。
+4. 不实现复杂认证、重试策略、流式响应。
+5. HTTP 异常返回失败动作结果，不中断主流程。
+
+**验证**：运行 `python -m pytest tests/test_hooks_actions.py -k http -v`，用本地测试 HTTP 服务验证请求到达和状态码记录。
+
+## T7: HookEngine、once、Prompt 缓冲区和后台执行
+
+**文件**：`monkeycode/hooks/engine.py`、`tests/test_hooks_engine.py`
+
+**依赖**：T1-T6
+
+**步骤**：
+
+1. 实现 `HookEngine.dispatch(event_name, context)`，按事件名筛选规则，按稳定顺序匹配并执行动作。
+2. 实现 `HookEngine.before_tool(...)`，对 `tool.before` 返回 allow 或 block。
+3. 实现进程内 `once` 标记，同一规则首次匹配后执行，后续匹配跳过。
+4. 实现 `HookPromptBuffer`，支持 `next_prompt`、`turn_context`、`session_context`、`tool_result` 四类目标。
+5. 实现 `consume_prompt_blocks(...)`，默认 `next_prompt` 一次消费，session/turn 目标按生命周期清理。
+6. 实现 `background` 执行：提交后台线程池，主流程不等待，完成/失败写日志。
+7. Hook 动作自身异常必须被捕获并记录，`dispatch` 不向调用方抛出。
+
+**验证**：运行 `python -m pytest tests/test_hooks_engine.py -v`，覆盖无条件匹配、条件不匹配、once、Prompt 消费、session 去重、后台不阻塞、动作异常容错、工具拦截决策。
+
+## T8: ToolScheduler 工具生命周期接线
+
+**文件**：`monkeycode/tool_scheduler.py`、`tests/test_hooks_integration.py`、必要时更新 `tests/test_tool_scheduler.py`
+
+**依赖**：T7
+
+**步骤**：
+
+1. `ToolScheduler` 构造参数增加可选 `hook_engine`，默认 `None` 或空 HookEngine 时行为保持不变。
+2. `_execute_or_reject()` 开头触发 `tool.before`。
+3. 如果 `tool.before` 返回 block，合成 `ToolResult(success=False, error_type="hook_intercepted", error_message=<reason>)`，不调用原工具。
+4. 非拦截规则执行后，原工具继续走现有 Plan Mode、schema、权限和真实执行流程。
+5. 工具结果成功时触发 `tool.after`。
+6. 工具结果失败、权限拒绝、schema 错误、超时、未知工具等触发 `tool.error`。
+7. 并行工具批处理保持现有行为；每个 tool call 内部 Hook 顺序稳定。
+
+**验证**：运行 `python -m pytest tests/test_hooks_integration.py -k tool -v tests/test_tool_scheduler.py -v`，确认拦截时原工具未执行，非拦截时原工具执行，失败结果能触发 `tool.error`。
+
+## T9: AgentRunner 轮次、消息和 Prompt 事件接线
+
+**文件**：`monkeycode/agent.py`、`tests/test_hooks_integration.py`、必要时更新 `tests/test_agent_runner.py`
+
+**依赖**：T7, T8
+
+**步骤**：
+
+1. `AgentRunner` 构造参数增加可选 `hook_engine`。
+2. 用户消息写入 session 后派发 `message.user_received`。
+3. 每轮开始派发 `turn.started`，模型最终回复完成派发 `message.assistant_completed` 和 `turn.completed`。
+4. provider error、stream error、其它轮次错误路径派发 `turn.error`，再保持现有错误事件行为。
+5. `_prompt_payload()` 构建前派发 `message.prompt_before_build`。
+6. `_dynamic_context_blocks()` 合并 Skill active block 和 Hook prompt blocks，确保 Hook 注入内容可被下一次模型请求观察。
+7. Prompt 构建完成后派发 `message.prompt_after_build`，该事件产生的 `next_prompt` 注入进入下一次请求。
+8. `ToolScheduler` 创建时传入同一个 HookEngine。
+
+**验证**：运行 `python -m pytest tests/test_hooks_integration.py -k "agent or prompt" -v tests/test_agent_runner.py -v`，确认 Prompt 注入出现在 provider 收到的动态系统消息中，且无 Hook 配置时现有 Agent 测试不变。
+
+## T10: CLI、TUI、系统和上下文事件接线
+
+**文件**：`monkeycode/cli.py`、`monkeycode/tui.py`、`monkeycode/context.py` 或 `monkeycode/agent.py`、`tests/test_hooks_integration.py`、必要时更新 `tests/test_cli.py`、`tests/test_tui.py`
+
+**依赖**：T3, T7, T9
+
+**步骤**：
+
+1. `cli` 启动时调用 `load_hook_config(workspace_root)`。
+2. 构造 `HookEngine` 并传给 `AgentRunner` 与 TUI。
+3. 启动期派发 `system.config_loaded` 和 `system.hooks_loaded`，上下文包含配置路径、合法规则数、非法规则数。
+4. TUI 会话创建时派发 `session.started`。
+5. TUI 会话结束或退出时派发 `session.ended`。
+6. `/clear` 或等价清空路径派发 `session.cleared`。
+7. 如果现有恢复会话路径可识别，恢复时派发 `session.resumed`；没有真实恢复入口时不伪造事件。
+8. 上下文压缩前后派发 `system.context_before_compact` 和 `system.context_after_compact`。
+
+**验证**：运行 `python -m pytest tests/test_hooks_integration.py -k "session or system or context" -v tests/test_cli.py tests/test_tui.py -v`。
+
+## T11: 无配置回归和失败容错测试
+
+**文件**：`tests/test_hooks_integration.py`、必要时更新现有回归测试
+
+**依赖**：T8-T10
+
+**步骤**：
+
+1. 增加无 Hook 配置的 Agent 对话测试，确认工具定义、Plan Mode、权限行为不变。
+2. 增加非法 Hook YAML 测试，确认系统报告 validation issue，但 Agent 仍能启动并对话。
+3. 增加 Hook 动作抛异常测试，确认当前对话、工具执行或消息处理继续运行。
+4. 增加后台动作失败测试，确认失败可在日志中观察。
+5. 增加敏感 HTTP header 日志测试，确认不泄露 `Authorization`。
+
+**验证**：运行 `python -m pytest tests/test_hooks_integration.py -v`。
+
+## T12: README 文档和示例配置
+
+**文件**：`README.md`
+
+**依赖**：T3, T7-T10
+
+**步骤**：
+
+1. 增加 Hook 配置位置说明：`~/.monkeycode/hooks.yaml`、`monkeycode.hooks.yaml`、`.monkeycode/hooks.local.yaml`。
+2. 列出支持事件名。
+3. 列出条件匹配写法：`exact`、`glob`、`regex`、`negate`、`all`、`any`。
+4. 列出四类动作字段：`command`、`prompt`、`http`、`subagent`。
+5. 增加 `tool.before` 拦截 `run_command` 特定参数的 YAML 示例。
+6. 增加 Prompt 注入、HTTP 通知、once、background、timeout 示例。
+7. 明确本阶段边界：SubAgent 只占位，once 不持久化，无显式优先级。
+
+**验证**：运行 `python -m pytest tests/test_hooks_config.py -v`，确保 README 示例中的 YAML 片段可被测试复制后解析。
+
+## T13: 全量测试和静态检查
+
+**文件**：无
+
+**依赖**：T1-T12
+
+**步骤**：
+
+1. 运行 Hook 相关测试。
+2. 运行现有权限、工具调度、Agent、Prompt、CLI、TUI 测试。
+3. 运行全量测试套件。
+4. 运行项目现有 lint 或格式检查命令；如果项目没有统一 lint 命令，至少运行 `python -m pytest` 和 `git diff --check`。
+5. 修复所有与本任务相关的失败；遇到既有无关失败时记录清楚，不扩大修改范围。
+
+**验证**：
+
+- `python -m pytest tests/test_hooks_matcher.py tests/test_hooks_config.py tests/test_hooks_actions.py tests/test_hooks_engine.py tests/test_hooks_integration.py -v`
+- `python -m pytest`
+- `git diff --check`
+
+## T14: 端到端验收准备和手动流程
+
+**文件**：无
+
+**依赖**：T13
+
+**步骤**：
+
+1. 在临时工作区写入一个 `monkeycode.hooks.yaml`，包含：Prompt 注入、shell command、HTTP、subagent 占位、once、background、tool.before 拦截。
+2. 启动本地测试 HTTP 服务，用于观察 HTTP Hook 请求。
+3. 启动 MonkeyCode。
+4. 输入一段真实对话请求，让模型调用一个会被拦截的工具参数，观察模型收到 `hook_intercepted` 结果后是否调整。
+5. 输入一段不会被拦截的真实请求，观察工具正常执行且 `tool.after` Hook 可见。
+6. 触发 Prompt 注入场景，观察下一次模型请求能看到注入文本。
+7. 触发一次上下文压缩或使用现有压缩入口，观察压缩前后事件。
+8. 对照后续 `checklist.md` 逐项验收。
+
+**验证**：保留命令输出、日志片段、MonkeyCode 对话现象，供最终验收报告引用。
+
+## 依赖关系
+
+```text
+T1
+-> T2
+-> T3
+-> T4
+-> T5
+-> T6
+-> T7
+-> T8
+-> T9
+-> T10
+-> T11
+-> T12
+-> T13
+-> T14
+```
+
+可并行点：
+
+- T3 和 T4 在 T1、T2 完成后可以并行。
+- T5 和 T6 可以在 T4 后分开实现，但合入 T7 前都要完成。
+- T12 可在 T8-T10 接线稳定后与 T11 并行。
+
+## 建议提交点
+
+1. T1-T4 完成后提交：Hook 基础类型、匹配、配置和日志。
+2. T5-T7 完成后提交：动作执行和 HookEngine。
+3. T8-T10 完成后提交：Agent、ToolScheduler、CLI、TUI 生命周期接线。
+4. T11-T14 完成后提交：测试、文档和端到端验收。

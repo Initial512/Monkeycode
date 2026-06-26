@@ -6,6 +6,8 @@ from pathlib import Path
 
 from monkeycode.config import load_config
 from monkeycode.errors import MonkeyCodeError
+from monkeycode.hooks.config import load_hook_config
+from monkeycode.hooks.engine import HookEngine
 from monkeycode.mcp import McpToolManager, load_mcp_config
 from monkeycode.permissions import PermissionMode
 from monkeycode.providers.factory import create_provider
@@ -68,6 +70,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     tool_executor = None
+    hook_engine = None
 
     try:
         workspace_root = Path.cwd()
@@ -83,6 +86,28 @@ def main(argv: list[str] | None = None) -> int:
             load_permission_rules=True,
         )
         tool_executor.add_close_callback(mcp_manager.close)
+        hook_config = load_hook_config(workspace_root)
+        for issue in hook_config.issues:
+            print(f"Hook config warning: {issue.format()}", file=sys.stderr)
+        hook_engine = HookEngine(hook_config, tool_executor=tool_executor)
+        hook_engine.dispatch(
+            "system.config_loaded",
+            {
+                "workspace_root": str(workspace_root),
+                "config": {"path": str(resolve_config_path(args.config))},
+            },
+        )
+        hook_engine.dispatch(
+            "system.hooks_loaded",
+            {
+                "workspace_root": str(workspace_root),
+                "hooks": {
+                    "loaded_count": len(hook_config.rules),
+                    "invalid_count": len(hook_config.issues),
+                },
+            },
+        )
+        tool_executor.add_close_callback(hook_engine.close)
     except MonkeyCodeError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
@@ -95,6 +120,7 @@ def main(argv: list[str] | None = None) -> int:
             workspace_root=Path.cwd(),
             resume_session_id=args.resume_session,
             enable_local_state=True,
+            hook_engine=hook_engine,
         )
     finally:
         if tool_executor is not None:

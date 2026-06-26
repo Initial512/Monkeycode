@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import fnmatch
 import re
 from dataclasses import dataclass, field
 from enum import Enum
@@ -10,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 import yaml
 
 from monkeycode.errors import ConfigError
+from monkeycode.hooks.matcher import permission_pattern_matches
 
 if TYPE_CHECKING:
     from monkeycode.tools.base import ToolPolicy, ToolResult
@@ -108,11 +108,7 @@ class PermissionRule:
     def matches(self, tool_name: str, target: str) -> bool:
         if self.tool_name != tool_name:
             return False
-        pattern = _normalize_match_value(self.pattern)
-        candidate = _normalize_match_value(target)
-        if _has_glob(pattern):
-            return fnmatch.fnmatchcase(candidate, pattern)
-        return candidate == pattern
+        return permission_pattern_matches(self.pattern, target)
 
 
 @dataclass

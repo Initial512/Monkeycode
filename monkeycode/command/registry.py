@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from monkeycode.command.command import Command
 
 
@@ -36,3 +38,19 @@ class Registry:
         if not normalized:
             return self.visible()
         return [command for command in self._visible if command.name.startswith(normalized)]
+
+    def remove_if(self, pred: Callable[[Command], bool]) -> None:
+        remove_commands = {command.name for command in self._visible if pred(command)}
+        seen: set[str] = set()
+        for command in self._by_name.values():
+            if command.name in seen:
+                continue
+            seen.add(command.name)
+            if pred(command):
+                remove_commands.add(command.name)
+        self._visible = [command for command in self._visible if command.name not in remove_commands]
+        self._by_name = {
+            key: command
+            for key, command in self._by_name.items()
+            if command.name not in remove_commands
+        }

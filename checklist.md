@@ -1,160 +1,130 @@
-﻿# Skill 技能包系统 Checklist​
-​
-> 每一项通过运行代码或观察行为来验证。最后一节"端到端场景（tmux 实跑）"必须在 tmux 内实际跑过。​
-​
-## 实现完整性​
-​
-- [ ] `monkeycode.skills` 包可正常 import（验证：`python -c "import monkeycode.skills"` 无错）​
-- [ ] `monkeycode.tool.load_skill` 与 `monkeycode.tool.install_skill` 可正常 import（验证：`python -c "from monkeycode.tool import load_skill, install_skill"`）​
-- [ ] `monkeycode.prompt` 改造后单测通过（验证：`pytest tests/test_prompt.py`）​
-- [ ] `monkeycode.command` 改造后单测通过（验证：`pytest tests/test_command*.py`）​
-- [ ] `monkeycode.agent` 改造后单测通过（验证：`pytest tests/test_agent*.py`）​
-- [ ] 整包可启动（验证：`python -m monkeycode` 不报错）​
-- [ ] `ruff check .` 无新增告警​
-- [ ] `ruff format --check .` 通过​
-- [ ] 内置三个 Skill（commit / review / test）的 SKILL.md 通过 frontmatter 与 body 双重校验（验证：启动后 `/skill` 输出三行）​
-​
-## Skill 定义与解析​
-​
-- [ ] 一个最简的合法 SKILL.md（仅 name + description）能被 parser 解析成功（验证：`tests/test_skills_parser.py` 中 `test_parse_skill_dir_minimal` 通过）​
-- [ ] 非法 name（大写、空格、超长）被 parser 拒绝（验证：`tests/test_skills_parser.py` 中 `test_parse_skill_dir_invalid_name` 通过）​
-- [ ] `tool.json` 合法时解析为 ToolSpec 列表（验证：`tests/test_skills_parser.py` 中 `test_parse_skill_dir_with_tool_json` 通过）​
-- [ ] 缺 SKILL.md 时抛 `FileNotFoundError`（验证：`tests/test_skills_parser.py` 中 `test_parse_skill_dir_no_skill_md` 通过）​
-​
-## Catalog 加载​
-​
-- [ ] 空 work_dir + 空 HOME 启动时 Catalog 仅含三个内置 Skill（验证：`tests/test_skills_catalog.py` `test_load_catalog_builtin_only` 通过）​
-- [ ] 用户目录下同名 Skill 覆盖内置（验证：`test_load_catalog_user_override` 通过）​
-- [ ] 项目目录下同名 Skill 覆盖用户（验证：`test_load_catalog_project_override` 通过）​
-- [ ] 单个 Skill 解析失败（损坏 SKILL.md）只跳过它本身，其它 Skill 仍能加载（验证：写一个临时 user 目录含损坏 + 合法两个 Skill，启动后只看到合法那一个）​
-- [ ] Skill 名字与 ch10 已有命令冲突时跳过加载（验证：临时建一个 name=help 的 Skill 放 user 目录，启动 stderr 打 warning 且 `/help` 仍为内置命令）​
-​
-## fail-fast 依赖检查​
-​
-- [ ] Skill 的 `allowed_tools` 引用不存在的工具时，启动 stderr 输出对应错误并把该 Skill 从 Catalog 中剔除（验证：建一个含 `allowed_tools: [NotExist]` 的 Skill，启动 stderr 含 `allowed_tool "NotExist" not registered`，`/skill` 中不出现该 Skill）​
-- [ ] `load_skill` / `install_skill` 在 fail-fast 检查中被视为允许引用（验证：建一个 `allowed_tools: [load_skill]` 的 Skill，启动正常加载，不报错）​
-​
-## Slash Command 自动注册​
-​
-- [ ] 启动后 `/help` 包含 `/commit [skill]`、`/review [skill]`、`/test [skill]` 三行且不再有独立 `/review`（验证：tmux 启动后键入 `/help`）​
-- [ ] `/help` 包含 `/skill` 一行（验证：同上）​
-- [ ] 用 Tab 补全输入 `/comm`，菜单展示 `/commit [skill]` 候选（验证：tmux 实跑）​
-​
-## 两阶段加载
-- [ ] System prompt 中含 `## Available Skills` 区块，列出全部 Catalog Skill 的 `- name: description`（验证：在 `agent.run` 前打日志或加一个 dump-prompt 测试用例）​
-- [ ] 未激活任何 Skill 时 env context 不含 `## Active Skills` 区块（验证：单测 `render_active_skills_block([]) == ""`）​
-- [ ] 激活一个 Skill 后下一轮 env context 含 `## Active Skills` 区块包含该 Skill 的 body（验证：用单测覆盖 `render_active_skills_block`；端到端见 tmux 场景）​
-​
-## LoadSkill 工具​
-​
-- [ ] 调用 LoadSkill({"name":"commit"}) 后 `active.names()` 包含 `"commit"`（验证：单测）​
-- [ ] 调用 LoadSkill 不存在的 name 时返回 `unknown skill: <name>`，对话不中断（验证：tmux 实跑触发）​
-- [ ] LoadSkill 调用时即便 `allowed_tools` 是空白名单也可见（验证：单测 `Registry.definitions_filtered([])` 输出包含 `load_skill`）​
-- [ ] LoadSkill 在 Plan Mode 下可调用，不被权限拦截（验证：tmux 实跑 `/plan` 后让 LLM 触发 LoadSkill）​
-​
-## /clear​
-​
-- [ ] `/clear` 之后 `active.names()` 为空（验证：tmux 实跑：先触发 LoadSkill 激活某 Skill，再 `/clear`，下一轮观察 env context 无 Active Skills 块）​
-- [ ] `/clear` 之后新会话可在 `/resume` 列表中看到旧会话条目（验证：与 ch10 N9 一致，回归现有行为）​
-​
-## Skill 执行器​
-​
-- [ ] inline Skill 执行后主对话历史新增一条 user 消息（验证：tmux 触发 `/commit` 后 `/session` 显示路径，查看会话 JSONL）​
-- [ ] inline Skill 的 SOP 顶部含 "This skill is designed to use only these tools: ..." 提示（验证：单测覆盖 `render_body`）​
-- [ ] fork Skill 跑完后主对话新增一条 assistant 消息（验证：tmux 触发 `/review` 后会话 JSONL 末尾是 assistant 角色消息）​
-- [ ] fork Skill 失败（如子 Agent 报错或超时）时返回的 assistant 消息为 `[skill <name> failed: ...]` 文本（验证：mock provider 出错的执行器单测）​
-​
-## tool.json 专属工具​
-​
-- [ ] 一个含 `tool.json` 的 Skill 被 LoadSkill 激活后，主工具注册中心新增对应的工具名（验证：tmux 实跑：放一个测试 Skill 含 echo 的 `tool.json`，激活后让 LLM 调那个工具，观察输出）​
-- [ ] 专属工具 exec 超时 30 秒（验证：`tests/test_tool_skill_tool.py`：脚本 `sleep 100` 时返回 `asyncio.TimeoutError` 触发的错误结果）​
-- [ ] 专属工具 `returncode != 0` 视为失败，stderr 内容并入 result 文本（验证：单测）​
-​
-## InstallSkill​
-​
-- [ ] 合法 zip 安装后 `~/.monkeycode/skills/<top_dir>/` 出现 SKILL.md（验证：单测 + tmux 实跑）​
-- [ ] 合法 zip 安装后 `/skill` 立即列出新 Skill 且 `/<name>` 可调用（验证：端到端）​
-- [ ] zip-slip（含 `..` 路径）被拒绝，`~/.monkeycode/skills/` 无副作用（验证：单测 `test_install_from_url_zip_slip`）​
-- [ ] zip 内顶层目录命名违规时拒绝（验证：单测）​
-- [ ] InstallSkill 工具在 Plan Mode 下被权限引擎拦截，需要切回默认模式才能装（验证：tmux 实跑 `/plan` → 自然语言让 Agent 装 Skill → 看到权限被拦截）​
-​
-## /skill 命令
-- [ ] `/skill` 首行输出 `Available skills (N):`，随后每条一行 ` /<name> <description>`（按字典序、固定列宽对齐），末行输出 `Type /<skill-name> to invoke a skill.`（验证：tmux 实跑）​
-- [ ] Catalog 为空时 `/skill` 输出 `No skills loaded.`（验证：清空内置 Skill 资源后启动）​
-​
-## 编译与测试​
-​
-- [ ] `python -m monkeycode` 能正常启动（在合法配置下进入 TUI）​
-- [ ] `pytest` 通过（含新增的 `tests/test_skills_*.py` 与 `tests/test_command_skill*.py`）​
-- [ ] `ruff check .` 无新增告警​
-- [ ] `ruff format --check .` 通过​
-- [ ] （可选）`mypy src/monkeycode` 通过​
-​
-## 端到端场景（tmux 实跑）​
-​
-> 在 tmux 内启动 monkeycode，按下面流程一步步操作；每步附"观察"项。​
-​
-**前置**：​
-- 用 `tmux new -s monkey-ch11 -x 200 -y 50` 起一个固定大小的 tmux session​
-- `cd /Users/codemelo/monkeycode && uv sync && python -m monkeycode`​
-​
-**步骤**：​
-​
-1. **启动与就绪**​
-- 操作：进程启动​
-- 观察：banner 正常显示；状态栏底部含 "Type a message and press Enter..."；进程不抛异常；stderr 无 "skipped" 类错误（如果用户/项目目录干净）​
-​
-2. **`/help`**​
-- 操作：键入 `/help` 回车​
-- 观察：输出含 11 条 ch10 命令（已无独立 `/review`）+ `/skill` + `/commit [skill]` + `/review [skill]` + `/test [skill]`，共 15 行​
-​
-3. **`/skill`**​
-- 操作：键入 `/skill` 回车​
-- 观察：首行 `Available skills (3):`，随后三行 ` /commit ...` / ` /review ...` / ` /test ...`，末行 `Type /<skill-name> to invoke a skill.`​
-​
-4. **显式调用 inline Skill `/commit`**​
-- 操作：键入 `/commit` 回车​
-- 观察：状态栏立即进入流式；AI 开始按 commit SOP 走（应该会调 git status / diff）；本步骤是真实操作，按 q/esc 可中断；目的是验证 inline 路径联通​
-​
-5. **显式调用 fork Skill `/review`**​
-- 操作：在主对话先随便说一句 "I just edited some files."（让主对话有上下文），然后键入 `/review`​
-- 观察：状态栏进入流式；AI 输出审查报告；最后主对话新增一条 assistant 消息（含审查结果）；`fork_context=none` 意味着子 Agent 看不到 "I just edited..." 那条 user 消息​
-​
-6. **意图触发 LoadSkill**​
-- 操作：键入自然语言 "我想做后端面试准备"（或类似能匹配 backend-interview-like description 的 Skill；如果当前 Catalog 只有 commit/review/test，需要先放一个 user-level Skill，name=backend-interview）​
-- 观察：LLM 调用 LoadSkill 工具，工具结果为 "Skill backend-interview activated..."；下一轮起 env context 中出现该 Skill 的 SOP body​
-​
-7. **`/clear` 清空激活**​
-- 操作：键入 `/clear` 回车​
-- 观察：对话区清空、session 新建；接着说一句任意话题，env context 中不再含上一轮激活的 SOP（可通过让 Agent 复述"现在你激活了什么 Skill"间接验证，或开启 debug 日志）​
-​
-8. **InstallSkill 安装第三方 Skill**​
-- 操作：用 `python3 -m http.server 8080` 在本地 8080 端口托管一个写好的 `test-skill.zip`（含 `myskill/SKILL.md`），切到 monkeycode 输入 "把这个 skill 装下：http://localhost:8080/test-skill.zip"​
-- 观察：Agent 调 install_skill 工具；安装成功后 `/skill` 列表立即出现 myskill；`/myskill` 可调用​
-​
-9. **`/clear` → 新会话不残留**​
-- 操作：先激活 myskill，再 `/clear`，再 `/skill`​
-- 观察：`/skill` 仍能看到 myskill（Catalog 与 Active 列表是两个概念，Catalog 不清）；env context 已无 Active Skills 块​
-​
-10. **退出**​
-- 操作：`/exit` 回车​
-- 观察：进程优雅退出，无错误日志​
-​
-## 验收报告模板
-```​
-## 验收报告​
-​
-### 通过​
-- [x] 实现完整性 — 全包启动：python -m monkeycode 输出 ...​
-- [x] /help 列表正确：含 /skill, /commit [skill] ...​
-- [x] /skill 输出三行内置 Skill ...​
-​
-### 未通过​
-- [ ] 第 X 项 — 预期：...，实际：...，修复方案：...​
-​
-### 端到端​
-- [x] 启动与就绪 — 结果：banner 正常​
-- [x] /help — 结果：15 行命令​
-- [x] /skill — 结果：commit/review/test 三行​
-- ...（按上面 10 步逐条列出）​
+# Hook 自动化规则系统 Checklist
+
+> 每一项都必须通过命令输出、测试结果、日志片段或真实 MonkeyCode 对话现象来验证。开发完成后先运行测试，再按端到端场景实跑，最后按本清单提交验收报告。
+
+## 可观测行为检查
+
+- [ ] 合法最小规则可加载并执行。验证：配置仅包含 `event` 和 `action` 的 Hook YAML，运行对应测试或启动流程后能观察到动作结果；通过标准：规则进入合法规则列表，事件触发时产生动作日志或动作输出。
+- [ ] 省略 `if` 的规则无条件触发。验证：使用无 `if` 的 `turn.started` 或 `message.user_received` 规则；通过标准：每次对应事件触发都能看到动作执行记录。
+- [ ] 缺少 `event` 的规则被跳过。验证：`tests/test_hooks_config.py` 中缺 `event` 用例通过；通过标准：validation issue 含来源文件、规则序号和缺失字段名，合法规则不受影响。
+- [ ] 缺少 `action` 的规则被跳过。验证：`tests/test_hooks_config.py` 中缺 `action` 用例通过；通过标准：validation issue 含来源文件、规则序号和缺失字段名，合法规则不受影响。
+- [ ] 未知事件名被拒绝。验证：配置 `event: nope.event`；通过标准：规则加载失败并报告原始事件名。
+- [ ] 未知动作类型被拒绝。验证：配置 `action.type: unknown`；通过标准：规则加载失败并报告原始动作类型。
+- [ ] `all` 条件组合按全部满足执行。验证：配置两个同时满足的条件；通过标准：两项都满足时执行，任一不满足时不执行。
+- [ ] `any` 条件组合按任一满足执行。验证：配置两个条件，其中一个满足；通过标准：至少一项满足时执行，全部不满足时不执行。
+- [ ] 同一条规则同时声明 `all` 和 `any` 时被跳过。验证：`tests/test_hooks_config.py` 覆盖该配置；通过标准：validation issue 明确指出不能混用组合方式。
+- [ ] 精确匹配、glob 匹配、regex 匹配和 `negate: true` 均可观察。验证：`tests/test_hooks_matcher.py` 覆盖四类匹配；通过标准：满足条件执行，不满足条件不执行。
+- [ ] 条件字段不存在时按不匹配处理。验证：匹配 `tool.arguments.missing`；通过标准：不抛异常，不执行动作，并有可诊断日志或测试断言。
+- [ ] `command` 动作记录退出码、stdout、stderr、耗时。验证：执行一条成功命令和一条失败命令；通过标准：动作结果或日志含 `exit_code`、`stdout`、`stderr`、`duration_ms`。
+- [ ] `command` 动作超时后不中断主流程。验证：配置短超时命令；通过标准：日志含 timeout 信息，后续 Agent 或测试流程继续。
+- [ ] `prompt` 动作能进入下一次模型请求。验证：集成测试捕获 provider 收到的动态系统消息；通过标准：下一次请求中出现 Hook 注入文本，且默认不会无限重复追加。
+- [ ] `http` 动作能发出请求并记录响应状态。验证：本地测试 HTTP 服务收到请求；通过标准：服务端收到 method、path、body，Hook 结果记录响应状态码。
+- [ ] `subagent` 动作只返回占位结果。验证：配置 `action.type: subagent`；通过标准：结果或日志含“尚未接入真实运行”，没有启动真实子 Agent。
+- [ ] `once` 在当前进程生命周期内只执行一次。验证：同一事件触发两次；通过标准：第一次执行，第二次跳过，重启持久化不作为本阶段要求。
+- [ ] `background` 动作不阻塞主流程。验证：后台动作包含可观察延迟；通过标准：主流程立即继续，动作完成或失败后另有日志记录。
+- [ ] 拦截类规则声明 `background: true` 时加载失败。验证：`tool.before` + `target: tool_result` + `background: true`；通过标准：validation issue 明确指出拦截规则不能异步。
+- [ ] Hook 动作自身异常只记录日志。验证：构造抛异常的动作执行路径；通过标准：日志记录 event、rule id、action type、失败原因，当前对话或工具流程继续。
+- [ ] 日志不会泄露敏感值。验证：HTTP headers 或上下文中包含 `Authorization`、`api_key`、`token`、`password`、`secret`；通过标准：日志中只出现 `***REDACTED***`，不出现原始敏感值。
+
+## 集成检查
+
+- [ ] `monkeycode.hooks` 包可正常导入。验证：`python -c "import monkeycode.hooks"`；通过标准：命令退出码为 0。
+- [ ] Hook 配置默认三层路径可加载。验证：用户级、项目级、本地级分别放置规则；通过标准：加载顺序为用户级、项目级、本地级，同一文件内顺序不变。
+- [ ] 非法单条规则不影响其它合法规则。验证：同一 YAML 中同时放置非法和合法规则；通过标准：非法规则有 validation issue，合法规则仍执行。
+- [ ] 非法 YAML 文件不阻断 Agent 启动。验证：放置语法错误的 Hook YAML；通过标准：启动报告配置错误，但 MonkeyCode 仍能进入对话。
+- [ ] 无 Hook 配置时行为保持不变。验证：不放置任何 Hook YAML 后运行现有 Agent、工具、Plan Mode、权限测试；通过标准：现有测试通过，没有新增 Hook 日志或工具变化。
+- [ ] 权限规则原有 exact/glob 行为不回归。验证：运行权限相关测试；通过标准：`tests/test_permissions.py`、`tests/test_permission_rules.py`、`tests/test_permission_integration.py` 通过。
+- [ ] Hook 不能绕过现有权限系统。验证：Hook 未拦截时，危险命令、路径沙箱、Plan Mode 工具限制仍按原权限逻辑拒绝；通过标准：拒绝结果仍来自现有权限或 Plan Mode 机制。
+- [ ] `tool.before` 拦截特定工具参数后原工具不执行。验证：配置拦截 `run_command` 特定命令；通过标准：工具结果为 `error_type="hook_intercepted"`，命令副作用未发生。
+- [ ] `tool.before` 非拦截规则不影响原工具执行。验证：配置 `tool.before` 上的普通日志或 Prompt 动作；通过标准：Hook 执行后原工具仍返回真实结果。
+- [ ] 工具成功后触发 `tool.after`。验证：运行一个成功工具调用；通过标准：`tool.after` 规则能观察到工具名、参数和成功结果。
+- [ ] 工具失败后触发 `tool.error`。验证：运行 schema 错误、权限拒绝、超时或失败工具；通过标准：`tool.error` 规则能观察到 `error_type` 和错误信息。
+- [ ] Agent 轮次事件完整触发。验证：真实或模拟一轮对话；通过标准：`turn.started`、`message.user_received`、`message.assistant_completed`、`turn.completed` 均有可观察动作或日志。
+- [ ] Provider 或 stream 错误触发 `turn.error`。验证：用测试 provider 抛错；通过标准：Hook 记录 `turn.error`，原错误事件仍按现有逻辑返回。
+- [ ] Prompt 构建前后事件可观察。验证：配置 `message.prompt_before_build` 和 `message.prompt_after_build`；通过标准：两类事件均能拿到 Prompt 或工具上下文摘要。
+- [ ] 会话级事件可观察。验证：启动、退出、清空、恢复会话；通过标准：`session.started`、`session.ended`、`session.cleared`、有真实恢复入口时的 `session.resumed` 均可被 Hook 规则观察。
+- [ ] 系统级事件可观察。验证：启动配置加载、Hook 加载、上下文压缩前后；通过标准：`system.config_loaded`、`system.hooks_loaded`、`system.context_before_compact`、`system.context_after_compact` 有上下文和动作记录。
+
+## 错误路径和边界场景
+
+- [ ] 空 Hook 配置返回空规则集。验证：空文件、缺失文件、`hooks: []`；通过标准：加载成功，规则数为 0，Agent 行为不变。
+- [ ] 顶层不是 mapping 时报告配置错误。验证：YAML 顶层为 list 或 string；通过标准：文件级 validation issue 可定位文件路径。
+- [ ] `hooks` 不是 list 时报告配置错误。验证：`hooks: {}`；通过标准：文件级 validation issue 指出 `hooks` 类型错误。
+- [ ] 非法 `timeout_seconds` 被拒绝。验证：配置 0、负数、字符串；通过标准：对应规则跳过，错误信息包含原始 timeout 字段。
+- [ ] 坏 regex 在加载期被拒绝。验证：配置不合法正则；通过标准：规则跳过，错误信息包含原始 pattern。
+- [ ] 多条拦截规则匹配同一工具时第一条 block 生效。验证：配置两条 `tool.before` 拦截规则；通过标准：工具结果使用稳定顺序第一条规则的拒绝原因。
+- [ ] Prompt 注入去重生效。验证：session 级相同规则重复触发；通过标准：Prompt 中不出现无限重复内容。
+- [ ] 并行工具调用保持结果顺序。验证：多个只读工具并行执行且带 Hook；通过标准：最终 `scheduler.results` 顺序与原 tool call 顺序一致。
+- [ ] 后台动作失败可观察。验证：后台命令或 HTTP 请求失败；通过标准：主流程不等待，后续日志含失败原因。
+- [ ] 进程重启后 `once` 可重新执行。验证：一次运行中只执行一次，重启后再次触发；通过标准：符合“不持久化”边界。
+- [ ] README 中声明的本阶段不做事项没有被误实现为承诺能力。验证：SubAgent 不真实启动、无图形界面、无远程规则市场、无显式优先级、无 once 持久化；通过标准：文档和行为一致。
+
+## 必须运行的测试和检查命令
+
+- [ ] Hook 单测通过。命令：`python -m pytest tests/test_hooks_matcher.py tests/test_hooks_config.py tests/test_hooks_actions.py tests/test_hooks_engine.py tests/test_hooks_integration.py -v`；通过标准：全部通过。
+- [ ] 权限回归测试通过。命令：`python -m pytest tests/test_permissions.py tests/test_permission_rules.py tests/test_permission_integration.py -v`；通过标准：全部通过。
+- [ ] 工具调度和工具执行测试通过。命令：`python -m pytest tests/test_tool_scheduler.py tests/test_tools_executor.py tests/test_tool_integration.py -v`；通过标准：全部通过。
+- [ ] Agent 和 Prompt 测试通过。命令：`python -m pytest tests/test_agent_runner.py tests/test_agent_events.py tests/test_prompting.py -v`；通过标准：全部通过。
+- [ ] CLI 和 TUI 测试通过。命令：`python -m pytest tests/test_cli.py tests/test_tui.py -v`；通过标准：全部通过。
+- [ ] 全量测试通过。命令：`python -m pytest`；通过标准：退出码为 0。
+- [ ] 格式检查通过。命令：`git diff --check`；通过标准：无 trailing whitespace、冲突标记或空白错误。
+- [ ] 如果项目可用 lint 命令，则 lint 通过。命令：按 `pyproject.toml` 或项目文档中的现有命令执行；通过标准：无本任务新增告警。
+
+## 端到端场景
+
+### 场景 1: 无 Hook 配置启动
+
+- [ ] 操作：确保当前工作区没有 `monkeycode.hooks.yaml`，并临时避开用户级 `~/.monkeycode/hooks.yaml`。启动 `python -m monkeycode`。
+- [ ] 通过标准：MonkeyCode 正常进入 TUI；发一条普通对话请求能得到回复；Plan Mode 和现有工具列表行为与引入 Hook 前一致。
+
+### 场景 2: Prompt 注入
+
+- [ ] 操作：在工作区写入一条 `message.user_received` 或 `turn.started` 的 `prompt` Hook，内容为一段唯一标识文本；启动 MonkeyCode 并输入一条真实请求。
+- [ ] 通过标准：下一次模型请求或测试 provider 捕获的动态系统消息中包含该唯一标识文本；同一内容不会无限重复追加。
+
+### 场景 3: 工具执行前拦截
+
+- [ ] 操作：配置 `tool.before` 规则，匹配 `tool.name == run_command` 且 `tool.arguments.command` 命中某个 regex，`prompt target: tool_result` 返回拒绝原因。启动 MonkeyCode，输入会诱导模型调用该命令的真实请求。
+- [ ] 通过标准：原命令没有执行；工具结果包含 `hook_intercepted` 和拒绝原因；Agent Loop 未中断，模型能基于拒绝原因调整、解释或改用其它方案。
+
+### 场景 4: 工具前非拦截规则
+
+- [ ] 操作：配置 `tool.before` 的普通日志或 Prompt Hook，不使用 `target: tool_result`；让模型调用一个允许执行的只读或安全工具。
+- [ ] 通过标准：Hook 动作可观察，原工具仍执行并返回真实结果；随后能观察到 `tool.after`。
+
+### 场景 5: shell、timeout、once 和 background
+
+- [ ] 操作：配置一个 `command` Hook 写入可观察输出；另配一个短超时命令；再配置一条 `once: true` 规则和一条 `background: true` 规则。
+- [ ] 通过标准：普通命令记录 stdout/stderr/exit code；超时命令记录 timeout 且主流程继续；once 规则同一进程只执行一次；background 规则不阻塞对话并在完成或失败后写日志。
+
+### 场景 6: HTTP 和 SubAgent 占位
+
+- [ ] 操作：启动本地测试 HTTP 服务，配置 `http` Hook 指向该服务；再配置 `subagent` Hook。触发对应事件。
+- [ ] 通过标准：HTTP 服务收到请求，Hook 日志记录响应状态；SubAgent Hook 返回“尚未接入真实运行”的可观察结果，未启动真实子 Agent。
+
+### 场景 7: 错误配置容错
+
+- [ ] 操作：在同一个 Hook YAML 中放入一条非法规则和一条合法规则，再启动 MonkeyCode。
+- [ ] 通过标准：非法规则有清晰 validation issue，合法规则仍执行；MonkeyCode 能正常完成真实对话请求。
+
+### 场景 8: 上下文压缩事件
+
+- [ ] 操作：用现有压缩入口或构造测试触发上下文压缩前后事件。
+- [ ] 通过标准：`system.context_before_compact` 和 `system.context_after_compact` 均可被 Hook 规则观察，压缩流程本身继续完成。
+
+## 验收报告格式
+
+```text
+## 验收报告
+
+### 通过（N/M）
+- [x] 条目名称 - 证据：命令 ... 退出码 0；或日志包含 ...
+
+### 未通过（如有）
+- [ ] 条目名称 - 预期：...，实际：...，修复方案：...
+
+### 端到端
+- [x] 场景 1: 无 Hook 配置启动 - 结果：...
+- [x] 场景 2: Prompt 注入 - 结果：...
+- [x] 场景 3: 工具执行前拦截 - 结果：...
 ```

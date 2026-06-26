@@ -6,6 +6,7 @@ import re
 from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from monkeycode.config import ContextConfig
 from monkeycode.context import ContextManager, ContextStatus
@@ -15,16 +16,23 @@ from monkeycode.instructions import InstructionBundle, load_project_instructions
 from monkeycode.memory import MemoryStore, TurnSnapshot
 from monkeycode.messages import ToolCall
 from monkeycode.prompting import ModeInjectionState, PromptBuilder, PromptContext, PromptModule, ProviderPromptPayload, to_provider_prompt_payload
+from monkeycode.prompting import render_active_skills_block, render_skills_catalog
 from monkeycode.providers.base import ChatProvider
 from monkeycode.session import ChatSession
 from monkeycode.session_archive import SessionArchive
+from monkeycode.skills.adapter import active_to_prompt_entries, catalog_to_prompt_items
+from monkeycode.skills.active import ActiveSkills
+from monkeycode.skills.catalog import Catalog
 from monkeycode.streaming import StreamCollector
 from monkeycode.tool_scheduler import ToolScheduler
 from monkeycode.tools.base import ToolResult
 from monkeycode.tools.executor import ToolExecutor
 
+if TYPE_CHECKING:
+    from monkeycode.hooks.engine import HookEngine
 
-PLAN_TOOL_NAMES = {"read_file", "find_files", "search_code"}
+
+PLAN_TOOL_NAMES = {"read_file", "find_files", "search_code", "load_skill"}
 
 
 class AgentRunner:
@@ -40,6 +48,10 @@ class AgentRunner:
         memory_store: MemoryStore | None = None,
         user_home: Path | None = None,
         prompt_builder: PromptBuilder | None = None,
+        skill_catalog: Catalog | None = None,
+        active_skills: ActiveSkills | None = None,
+        allowed_tool_names: list[str] | None = None,
+        hook_engine: HookEngine | None = None,
     ) -> None:
         self.provider = provider
         self.tool_executor = tool_executor
@@ -60,6 +72,10 @@ class AgentRunner:
         )
         self.session_archive = session_archive
         self.memory_store = memory_store
+        self.skill_catalog = skill_catalog
+        self.active_skills = active_skills
+        self.allowed_tool_names = allowed_tool_names
+        self.hook_engine = hook_engine
         self._last_instruction_bundle = InstructionBundle(content="")
         self._memory_futures = []
 
@@ -80,6 +96,20 @@ class AgentRunner:
         session.add_user_message(user_input)
         if self.session_archive is not None:
             self.session_archive.append_user_message(user_input)
+        self._dispatch_hook(
+            "message.user_received",
+            mode=mode,
+            turn_index=effective_turn_index,
+            iteration=0,
+            message={"role": "user", "text": user_input},
+        )
+        self._dispatch_hook(
+            "turn.started",
+            mode=mode,
+            turn_index=effective_turn_index,
+            iteration=0,
+            message={"role": "user", "text": user_input},
+        )
         unknown_tool_streak = 0
         last_tool_results: list[tuple[ToolCall, ToolResult]] = []
 
@@ -107,10 +137,23 @@ class AgentRunner:
                 iteration=iteration,
                 tools=tools or [],
             )
+            self._dispatch_hook(
+                "system.context_before_compact",
+                mode=mode,
+                turn_index=effective_turn_index,
+                iteration=iteration,
+            )
             context_status = self.context_manager.prepare_before_request(
                 session,
                 prompt_payload=prompt_payload,
                 tools=tools or [],
+            )
+            self._dispatch_hook(
+                "system.context_after_compact",
+                mode=mode,
+                turn_index=effective_turn_index,
+                iteration=iteration,
+                context={"status": _context_status_payload(context_status)},
             )
             if _should_emit_context_status(context_status):
                 yield AgentEvent(
@@ -139,6 +182,13 @@ class AgentRunner:
                     if event.type == "error":
                         return
             except MonkeyCodeError as exc:
+                self._dispatch_hook(
+                    "turn.error",
+                    mode=mode,
+                    turn_index=effective_turn_index,
+                    iteration=iteration,
+                    error={"type": exc.__class__.__name__, "message": str(exc)},
+                )
                 yield AgentEvent(
                     type="error",
                     turn_index=effective_turn_index,
@@ -149,6 +199,13 @@ class AgentRunner:
                 )
                 return
             except Exception as exc:
+                self._dispatch_hook(
+                    "turn.error",
+                    mode=mode,
+                    turn_index=effective_turn_index,
+                    iteration=iteration,
+                    error={"type": exc.__class__.__name__, "message": str(exc)},
+                )
                 yield AgentEvent(
                     type="error",
                     turn_index=effective_turn_index,
@@ -178,6 +235,20 @@ class AgentRunner:
                 session.add_assistant_message(assistant_text)
                 if self.session_archive is not None:
                     self.session_archive.append_assistant_message(assistant_text)
+                self._dispatch_hook(
+                    "message.assistant_completed",
+                    mode=mode,
+                    turn_index=effective_turn_index,
+                    iteration=iteration,
+                    message={"role": "assistant", "text": assistant_text},
+                )
+                self._dispatch_hook(
+                    "turn.completed",
+                    mode=mode,
+                    turn_index=effective_turn_index,
+                    iteration=iteration,
+                    message={"role": "assistant", "text": assistant_text},
+                )
                 self._schedule_memory_update(session)
                 yield AgentEvent(
                     type="done",
@@ -190,6 +261,13 @@ class AgentRunner:
             if self.tool_executor is None:
                 message = "Tool call requested, but tools are not enabled."
                 session.add_assistant_message(response.assistant_text)
+                self._dispatch_hook(
+                    "turn.error",
+                    mode=mode,
+                    turn_index=effective_turn_index,
+                    iteration=iteration,
+                    error={"type": "tools_not_enabled", "message": message},
+                )
                 yield AgentEvent(
                     type="error",
                     turn_index=effective_turn_index,
@@ -213,7 +291,7 @@ class AgentRunner:
                     provider_payload=provider_payload,
                 )
 
-            scheduler = ToolScheduler(self.tool_executor, self.config)
+            scheduler = ToolScheduler(self.tool_executor, self.config, self.hook_engine)
             for event in scheduler.run_tool_calls(
                 tool_calls,
                 mode=mode,
@@ -240,6 +318,13 @@ class AgentRunner:
                 unknown_tool_streak = 0
 
             if unknown_tool_streak >= self.config.max_consecutive_unknown_tools:
+                self._dispatch_hook(
+                    "turn.error",
+                    mode=mode,
+                    turn_index=effective_turn_index,
+                    iteration=iteration,
+                    error={"type": "unknown_tool_limit", "message": "model repeatedly requested unknown tools"},
+                )
                 yield AgentEvent(
                     type="done",
                     turn_index=effective_turn_index,
@@ -258,6 +343,13 @@ class AgentRunner:
                 iteration=self.config.max_iterations,
                 text=summary,
             )
+        self._dispatch_hook(
+            "turn.error",
+            mode=mode,
+            turn_index=effective_turn_index,
+            iteration=self.config.max_iterations,
+            error={"type": "max_iterations", "message": "max iterations reached"},
+        )
         yield AgentEvent(
             type="done",
             turn_index=effective_turn_index,
@@ -314,6 +406,13 @@ class AgentRunner:
             if self.tool_executor is not None
             else Path.cwd()
         )
+        self._dispatch_hook(
+            "message.prompt_before_build",
+            mode=mode,
+            turn_index=turn_index,
+            iteration=iteration,
+            prompt={"tools": [getattr(tool, "name", "") for tool in tools or []]},
+        )
         rendered = self.prompt_builder.build(
             PromptContext.from_runtime(
                 workspace_root=workspace_root,
@@ -322,21 +421,52 @@ class AgentRunner:
                 turn_index=turn_index,
                 iteration=iteration,
                 available_tools=tools,
+                dynamic_context_blocks=self._dynamic_context_blocks(turn_index=turn_index),
             ),
             optional_modules=self._optional_prompt_modules(),
             injection_state=self._mode_injection_state,
+        )
+        self._dispatch_hook(
+            "message.prompt_after_build",
+            mode=mode,
+            turn_index=turn_index,
+            iteration=iteration,
+            prompt={
+                "stable_system_text": rendered.stable_system_text,
+                "dynamic_messages_count": len(rendered.dynamic_system_messages),
+                "tools": [getattr(tool, "name", "") for tool in tools or []],
+            },
         )
         return to_provider_prompt_payload(rendered)
 
     def _tool_definitions(self, mode: AgentMode):
         if self.tool_executor is None:
             return None
+        if self.allowed_tool_names is not None:
+            return self.tool_executor.registry.definitions_filtered(self.allowed_tool_names)
         if mode == AgentMode.PLAN:
-            return self.tool_executor.registry.definitions(allowed_names=PLAN_TOOL_NAMES)
+            return self.tool_executor.registry.definitions(
+                allowed_names=PLAN_TOOL_NAMES,
+                include_system=True,
+            )
         return self.tool_executor.registry.definitions()
 
     def compact_now(self, session: ChatSession) -> ContextStatus:
-        return self.context_manager.compact_now(session)
+        self._dispatch_hook(
+            "system.context_before_compact",
+            mode=AgentMode.EXECUTE,
+            turn_index=self._turn_counter,
+            iteration=0,
+        )
+        status = self.context_manager.compact_now(session)
+        self._dispatch_hook(
+            "system.context_after_compact",
+            mode=AgentMode.EXECUTE,
+            turn_index=self._turn_counter,
+            iteration=0,
+            context={"status": _context_status_payload(status)},
+        )
+        return status
 
     def _optional_prompt_modules(self) -> list[PromptModule]:
         modules: list[PromptModule] = []
@@ -372,7 +502,43 @@ class AgentRunner:
                         ),
                     )
                 )
+        if self.skill_catalog is not None:
+            catalog_text = render_skills_catalog(catalog_to_prompt_items(self.skill_catalog))
+            if catalog_text:
+                modules.append(PromptModule("skills_catalog", 66, catalog_text))
         return modules
+
+    def _dynamic_context_blocks(self, *, turn_index: int) -> list[str]:
+        blocks: list[str] = []
+        if self.active_skills is not None:
+            active_text = render_active_skills_block(active_to_prompt_entries(self.active_skills))
+            if active_text:
+                blocks.append(active_text)
+        if self.hook_engine is not None:
+            blocks.extend(self.hook_engine.consume_prompt_blocks(turn_index=turn_index))
+        return blocks
+
+    def _dispatch_hook(
+        self,
+        event_name: str,
+        *,
+        mode: AgentMode,
+        turn_index: int,
+        iteration: int,
+        **extra,
+    ) -> None:
+        if self.hook_engine is None:
+            return
+        context = {
+            "mode": mode.value,
+            "workspace_root": str(self.workspace_root),
+            "cwd": str(Path.cwd()),
+            "session": {"id": self.session_archive.session_id if self.session_archive is not None else ""},
+            "turn": {"index": turn_index},
+            "iteration": iteration,
+        }
+        context.update(extra)
+        self.hook_engine.dispatch(event_name, context)
 
     def _schedule_memory_update(self, session: ChatSession) -> None:
         if self.memory_store is None or self.session_archive is None:
@@ -396,6 +562,21 @@ def _looks_like_tool_markup(text: str) -> bool:
 
 def _should_emit_context_status(status: ContextStatus) -> bool:
     return bool(status.changed or status.error_message or status.breaker_active)
+
+
+def _context_status_payload(status: ContextStatus) -> dict[str, object]:
+    return {
+        "enabled": status.enabled,
+        "archived_count": status.archived_count,
+        "summary_attempted": status.summary_attempted,
+        "summary_created": status.summary_created,
+        "estimated_tokens": status.estimated_tokens,
+        "safety_margin_tokens": status.safety_margin_tokens,
+        "skipped_reason": status.skipped_reason,
+        "error_message": status.error_message,
+        "breaker_active": status.breaker_active,
+        "changed": status.changed,
+    }
 
 
 def _normalize_content_count_instruction(tool_call: ToolCall, user_text: str) -> ToolCall:
@@ -459,7 +640,6 @@ def _count_text_to_int(text: str) -> int | None:
         "涓夌": 3,
         "鍥?": 4,
         "浜斿": 5,
-        "鍏?": 6,
         "涓冨": 7,
         "鍏?": 8,
         "涔?": 9,

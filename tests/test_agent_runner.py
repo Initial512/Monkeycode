@@ -5,11 +5,14 @@ import json
 
 from monkeycode.agent import AgentRunner
 from monkeycode.config import ContextConfig
-from monkeycode.events import AgentConfig, AgentMode, CancellationToken
+from monkeycode.events import AgentConfig, CancellationToken
 from monkeycode.memory import MemoryStore
 from monkeycode.messages import StreamEvent, ToolCall
 from monkeycode.session import ChatSession
 from monkeycode.session_archive import SessionArchive
+from monkeycode.skills.active import ActiveSkills
+from monkeycode.skills.catalog import Catalog
+from monkeycode.skills.types import Skill, SkillMeta, SkillSource
 from monkeycode.tools import create_default_executor
 
 
@@ -162,6 +165,34 @@ def test_agent_runner_injects_instructions_and_memory(tmp_path: Path) -> None:
     assert "project rule" in prompt
     assert "偏好中文回答" in prompt
     assert "current user input wins" in prompt
+
+
+def test_agent_runner_injects_skill_catalog_and_active_block(tmp_path: Path) -> None:
+    catalog = Catalog()
+    catalog.register(
+        Skill(
+            meta=SkillMeta(name="commit", description="Commit changes"),
+            prompt_body="Commit body",
+            source_dir=tmp_path,
+            source=SkillSource.PROJECT,
+        )
+    )
+    active = ActiveSkills()
+    active.activate("commit", "Commit body")
+    provider = PromptCaptureProvider()
+    runner = AgentRunner(
+        provider,
+        tool_executor=create_default_executor(tmp_path),
+        skill_catalog=catalog,
+        active_skills=active,
+    )
+
+    list(runner.run_turn("hello", ChatSession()))
+
+    assert "## Available Skills" in provider.calls[0]["stable_system_text"]
+    assert "- commit: Commit changes" in provider.calls[0]["stable_system_text"]
+    assert "## Active Skills" in provider.calls[0]["dynamic_system_messages"][0]
+    assert "Commit body" in provider.calls[0]["dynamic_system_messages"][0]
 
 
 def test_agent_runner_appends_jsonl_and_schedules_memory(tmp_path: Path) -> None:

@@ -136,3 +136,22 @@ def test_run_command_captures_success_failure_and_timeout(tmp_path: Path) -> Non
     assert timeout.success is False
     assert timeout.error_type == "command_timeout"
     assert timeout.output["timed_out"] is True
+
+
+def test_run_command_replaces_invalid_output_bytes(tmp_path: Path) -> None:
+    registry = ToolRegistry()
+    registry.register(RunCommandTool())
+    tool_executor = ToolExecutor(
+        registry,
+        workspace_root=tmp_path,
+        permission_mode=PermissionMode.ALLOW,
+    )
+    (tmp_path / "emit_bytes.py").write_text(
+        "import sys\nsys.stdout.buffer.write(bytes([255]))\n",
+        encoding="utf-8",
+    )
+
+    result = tool_executor.execute(call("run_command", '{"command":"python emit_bytes.py"}'))
+
+    assert result.success is True
+    assert "�" in result.output["stdout"]

@@ -32,6 +32,8 @@ class RunCommandTool:
                 cwd=context.workspace_root,
                 shell=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 capture_output=True,
                 timeout=timeout_seconds,
             )
@@ -80,7 +82,9 @@ class RunCommandTool:
             )
 
 
-def _truncate(text: str | bytes, max_chars: int) -> tuple[str, bool]:
+def _truncate(text: str | bytes | None, max_chars: int) -> tuple[str, bool]:
+    if text is None:
+        text = ""
     if isinstance(text, bytes):
         text = text.decode("utf-8", errors="replace")
     if len(text) <= max_chars:

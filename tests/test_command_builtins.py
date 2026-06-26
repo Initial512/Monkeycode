@@ -32,8 +32,8 @@ def test_register_builtins_all_registered() -> None:
         "permission",
         "plan",
         "resume",
-        "review",
         "session",
+        "skill",
         "status",
     ]
 

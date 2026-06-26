@@ -6,10 +6,10 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TextIO
+from typing import TYPE_CHECKING, TextIO
 
 from monkeycode.agent import AgentRunner
-from monkeycode.command import CompletionMenu, Kind, Registry, parse, register_builtins
+from monkeycode.command import CompletionMenu, Kind, Registry, SkillSummary, parse, register_builtins, register_skills_as_commands
 from monkeycode.config import AppConfig
 from monkeycode.context import ContextStatus
 from monkeycode.events import AgentConfig, AgentEvent, AgentMode, CancellationToken
@@ -20,7 +20,14 @@ from monkeycode import prompts
 from monkeycode.providers.base import ChatProvider
 from monkeycode.session import ChatSession
 from monkeycode.session_archive import SessionArchive, cleanup_expired_sessions
+from monkeycode.skills import ActiveSkills, Catalog
+from monkeycode.skills.executor import Executor as SkillExecutor
+from monkeycode.tools.install_skill import InstallSkillTool
+from monkeycode.tools.load_skill import LoadSkillTool
 from monkeycode.tools.executor import ToolExecutor
+
+if TYPE_CHECKING:
+    from monkeycode.hooks.engine import HookEngine
 
 PLAIN_EXIT_COMMANDS = {"exit", "quit"}
 SHIFT_TAB_SEQUENCE = "\x1b[Z"
@@ -48,6 +55,10 @@ class LoopState:
     session: ChatSession
     archive: SessionArchive | None
     memory_store: MemoryStore | None
+    catalog: Catalog
+    active_skills: ActiveSkills
+    skill_executor: SkillExecutor
+    hook_engine: HookEngine | None
     agent: AgentRunner
     mode: AgentMode = AgentMode.EXECUTE
     usage_in: int = 0
@@ -218,6 +229,7 @@ class LoopCommandUI:
     def quit(self) -> None:
         if self.state.archive is not None:
             self.state.archive.end()
+        _dispatch_loop_hook(self.state, "session.ended")
         self.state.quit_requested = True
 
     def force_compact(self) -> None:
@@ -265,6 +277,90 @@ class LoopCommandUI:
         self.state.usage_in = 0
         self.state.usage_out = 0
         self.state.usage_total = 0
+        _dispatch_loop_hook(self.state, "session.cleared")
+        _dispatch_loop_hook(self.state, "session.started")
+
+    def list_catalog_skills(self) -> list[SkillSummary]:
+        return _skill_summaries(self.state.catalog)
+
+    def list_active_skills(self) -> list[str]:
+        return self.state.active_skills.names()
+
+    def clear_active_skills(self) -> None:
+        self.state.active_skills.clear()
+
+    def append_assistant_message(self, text: str) -> None:
+        self.state.session.add_assistant_message(text)
+        if self.state.archive is not None:
+            self.state.archive.append_assistant_message(text)
+
+    def recent_messages(self, n: int) -> list:
+        return self.state.session.messages[-n:]
+
+    def all_messages(self) -> list:
+        return self.state.session.messages
+
+    def run_fork_skill(
+        self,
+        name: str,
+        prompt: str,
+        allowed_tools: list[str],
+        fork_context: str,
+        model: str | None,
+    ) -> str:
+        fork_session = ChatSession()
+        if fork_context == "recent":
+            fork_session.replace_messages(self.recent_messages(5))
+        elif fork_context == "full":
+            fork_session.replace_messages(self.all_messages())
+        if model:
+            _write_text(self.stdout, f"[skill] model override {model} is not supported in this runtime; using current model\n")
+            self.stdout.flush()
+        fork_runner = AgentRunner(
+            self.state.provider,
+            tool_executor=self.state.tool_executor,
+            config=AgentConfig(
+                default_tool_timeout_seconds=(
+                    self.state.tool_executor.context.default_timeout_seconds
+                    if self.state.tool_executor
+                    else 10.0
+                ),
+                max_output_chars=(
+                    self.state.tool_executor.context.max_output_chars
+                    if self.state.tool_executor
+                    else 12000
+                ),
+            ),
+            context_config=self.state.config.context,
+            skill_catalog=self.state.catalog,
+            active_skills=ActiveSkills(),
+            allowed_tool_names=allowed_tools or None,
+            hook_engine=None,
+        )
+        try:
+            for event in fork_runner.run_turn(
+                prompt,
+                fork_session,
+                mode=AgentMode.EXECUTE,
+                cancel_token=CancellationToken(),
+            ):
+                if event.type == "usage":
+                    _record_usage(self.state, event.usage)
+                    self.state.agent.context_manager.record_usage(event.usage)
+                _consume_event(event, self.stdout)
+        except BaseException as exc:
+            return f"[skill {name} failed: {exc}]"
+
+        for message in reversed(fork_session.messages):
+            if message.role == "assistant" and isinstance(message.content, str):
+                return message.content
+        return f"[skill {name} failed: no assistant message]"
+
+    def has_catalog_skill(self, name: str) -> bool:
+        return self.state.catalog.get(name) is not None
+
+    async def execute_catalog_skill(self, name: str) -> None:
+        await self.state.skill_executor.execute(self, name, "")
 
     def cancel(self) -> None:
         _consume_event(AgentEvent(type="cancelled", stop_reason="cancelled"), self.stdout)
@@ -294,6 +390,7 @@ class LoopCommandUI:
         if restore.truncated_incomplete_tail:
             parts.append("truncated_incomplete_tail")
         self.println(f"[session] {' '.join(parts)}")
+        _dispatch_loop_hook(self.state, "session.resumed")
 
 
 def _build_agent(state: LoopState) -> AgentRunner:
@@ -309,6 +406,26 @@ def _build_agent(state: LoopState) -> AgentRunner:
         context_config=state.config.context,
         session_archive=state.archive,
         memory_store=state.memory_store,
+        skill_catalog=state.catalog,
+        active_skills=state.active_skills,
+        hook_engine=state.hook_engine,
+    )
+
+
+def _dispatch_loop_hook(state: LoopState, event_name: str) -> None:
+    if state.hook_engine is None:
+        return
+    state.hook_engine.dispatch(
+        event_name,
+        {
+            "workspace_root": str(state.root),
+            "cwd": str(Path.cwd()),
+            "mode": state.mode.value,
+            "session": {
+                "id": state.archive.session_id if state.archive is not None else "",
+                "message_count": len(state.session.messages),
+            },
+        },
     )
 
 
@@ -322,10 +439,20 @@ def run_chat_loop(
     workspace_root: Path | None = None,
     resume_session_id: str | None = None,
     enable_local_state: bool = False,
+    skill_catalog: Catalog | None = None,
+    active_skills: ActiveSkills | None = None,
+    hook_engine: HookEngine | None = None,
 ) -> int:
     root = (workspace_root or Path.cwd()).resolve()
+    catalog = skill_catalog or Catalog.load(root)
+    active = active_skills or ActiveSkills()
+    skill_executor = SkillExecutor(catalog)
+    if tool_executor is not None:
+        _register_skill_tools(tool_executor, catalog, active, root)
     command_registry = Registry()
     register_builtins(command_registry)
+    _remove_conflicting_skills(catalog, command_registry)
+    register_skills_as_commands(command_registry, _skill_summaries(catalog), skill_executor)
     session = ChatSession()
     archive: SessionArchive | None = None
     memory_store: MemoryStore | None = None
@@ -350,12 +477,19 @@ def run_chat_loop(
         session=session,
         archive=archive,
         memory_store=memory_store,
+        catalog=catalog,
+        active_skills=active,
+        skill_executor=skill_executor,
+        hook_engine=hook_engine,
         agent=None,  # type: ignore[arg-type]
     )
     state.agent = _build_agent(state)
     command_ui = LoopCommandUI(state, stdin, stdout)
     if enable_local_state and resume_session_id and session.messages:
         state.agent.compact_now(state.session)
+        _dispatch_loop_hook(state, "session.resumed")
+    else:
+        _dispatch_loop_hook(state, "session.started")
     _write_text(stdout, render_startup_banner(config))
     stdout.flush()
 
@@ -366,6 +500,7 @@ def run_chat_loop(
         if user_input == "":
             if state.archive is not None:
                 state.archive.end()
+            _dispatch_loop_hook(state, "session.ended")
             _write_text(stdout, "\n")
             stdout.flush()
             return 0
@@ -384,6 +519,7 @@ def run_chat_loop(
         if command in PLAIN_EXIT_COMMANDS:
             if state.archive is not None:
                 state.archive.end()
+            _dispatch_loop_hook(state, "session.ended")
             return 0
 
         if _dispatch_slash(command, command_registry, command_ui):
@@ -408,6 +544,15 @@ def _dispatch_slash(text: str, registry: Registry, ui: LoopCommandUI) -> bool:
         return False
     command = registry.lookup(name)
     if command is None:
+        if name and ui.has_catalog_skill(name):
+            if not ui.idle():
+                ui.error("请等待当前任务完成")
+                return True
+            try:
+                asyncio.run(ui.execute_catalog_skill(name))
+            except Exception as exc:
+                ui.error(str(exc))
+            return True
         ui.error("未知命令: 输入 /help 查看可用命令")
         return True
     if command.kind in {Kind.UI, Kind.PROMPT} and not ui.idle():
@@ -473,6 +618,51 @@ def _record_usage(state: LoopState, usage: dict | None) -> None:
         state.usage_total += total_tokens
     elif input_tokens is not None or output_tokens is not None:
         state.usage_total += (input_tokens or 0) + (output_tokens or 0)
+
+
+def _skill_summaries(catalog: Catalog) -> list[SkillSummary]:
+    return [
+        SkillSummary(
+            name=skill.meta.name,
+            description=skill.meta.description,
+            source=str(skill.source),
+            mode=skill.meta.mode,
+        )
+        for skill in catalog.list()
+    ]
+
+
+def _register_skill_tools(
+    tool_executor: ToolExecutor,
+    catalog: Catalog,
+    active: ActiveSkills,
+    root: Path,
+) -> None:
+    registry = tool_executor.registry
+    if registry.get("load_skill") is None:
+        registry.register(LoadSkillTool(catalog, active, registry))
+    if registry.get("install_skill") is None:
+        registry.register(InstallSkillTool(catalog, root))
+    issues = catalog.validate_tools(registry)
+    if issues:
+        for issue in issues:
+            print(
+                f'skill {issue.skill_name}: allowed_tool "{issue.tool_name}" not registered, skipped',
+                file=sys.stderr,
+            )
+        catalog.remove_many({issue.skill_name for issue in issues})
+
+
+def _remove_conflicting_skills(catalog: Catalog, command_registry: Registry) -> None:
+    conflicts: set[str] = set()
+    for skill in catalog.list():
+        if command_registry.lookup(skill.meta.name) is not None:
+            print(
+                f"skill {skill.meta.name}: conflicts with built-in slash command, skipped",
+                file=sys.stderr,
+            )
+            conflicts.add(skill.meta.name)
+    catalog.remove_many(conflicts)
 
 
 def _first_int(data: dict, keys: tuple[str, ...]) -> int | None:

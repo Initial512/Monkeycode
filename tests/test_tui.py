@@ -4,14 +4,12 @@ import json
 import sys
 from types import SimpleNamespace
 
-import pytest
-
 import monkeycode.tui as tui
-from monkeycode import prompts
 from monkeycode.config import AppConfig, SecretValue
 from monkeycode.errors import AuthenticationError
 from monkeycode.messages import StreamEvent
 from monkeycode.permissions import PermissionMode
+from monkeycode.skills.active import ActiveSkills
 from monkeycode.session_archive import SessionArchive
 from monkeycode.tools import create_default_executor
 from monkeycode.tui import render_startup_banner, run_chat_loop
@@ -197,7 +195,7 @@ def test_plan_mode_confirmation_can_switch_back_to_execute_mode(tmp_path) -> Non
     assert "确认执行这个计划吗？[y/n] >" in output
     assert "[mode] execute" in output
     assert len(provider.calls) == 2
-    assert provider.calls[0]["tool_names"] == ["read_file", "find_files", "search_code"]
+    assert provider.calls[0]["tool_names"] == ["read_file", "find_files", "search_code", "load_skill"]
     assert "write_file" in provider.calls[1]["tool_names"]
     assert "run_command" in provider.calls[1]["tool_names"]
     assert any("mode: plan" in message for message in provider.calls[0]["dynamic_system_messages"])
@@ -413,7 +411,23 @@ def test_help_lists_builtins_without_calling_provider() -> None:
     output = stdout.getvalue()
     assert code == 0
     assert provider.calls == []
-    for name in ["/clear", "/compact", "/do", "/exit", "/help", "/memory", "/permission", "/plan", "/resume", "/review", "/session", "/status"]:
+    for name in [
+        "/clear",
+        "/compact",
+        "/commit",
+        "/do",
+        "/exit",
+        "/help",
+        "/memory",
+        "/permission",
+        "/plan",
+        "/resume",
+        "/review",
+        "/session",
+        "/skill",
+        "/status",
+        "/test",
+    ]:
         assert name in output
     assert "/default" not in output
 
@@ -475,7 +489,52 @@ def test_review_injects_prompt_and_calls_provider() -> None:
 
     assert code == 0
     assert len(provider.calls) == 1
-    assert provider.calls[0][0].content == prompts.REVIEW_DIRECTIVE
+    assert "# Review Skill" in provider.calls[0][0].content
+    assert "This skill is designed to use only these tools:" in provider.calls[0][0].content
+
+
+def test_skill_command_lists_builtin_skills(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    provider = FakeProvider()
+    stdout = StringIO()
+
+    code = run_chat_loop(config(), provider, stdin=StringIO("/skill\nquit\n"), stdout=stdout)
+
+    output = stdout.getvalue()
+    assert code == 0
+    assert provider.calls == []
+    assert "Available skills (3):" in output
+    assert "/commit" in output
+    assert "/review" in output
+    assert "/test" in output
+
+
+def test_commit_skill_injects_prompt_and_calls_provider() -> None:
+    provider = FakeProvider()
+
+    code = run_chat_loop(config(), provider, stdin=StringIO("/commit\nquit\n"), stdout=StringIO())
+
+    assert code == 0
+    assert len(provider.calls) == 1
+    assert "# Commit Skill" in provider.calls[0][0].content
+    assert "This skill is designed to use only these tools:" in provider.calls[0][0].content
+
+
+def test_clear_command_clears_active_skills() -> None:
+    active = ActiveSkills()
+    active.activate("commit", "Body")
+
+    code = run_chat_loop(
+        config(),
+        FakeProvider(),
+        active_skills=active,
+        stdin=StringIO("/clear\nquit\n"),
+        stdout=StringIO(),
+    )
+
+    assert code == 0
+    assert active.names() == []
 
 
 def test_clear_starts_new_session_archive(tmp_path) -> None:

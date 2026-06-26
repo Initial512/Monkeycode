@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
 
 from monkeycode.events import AgentMode
 from monkeycode.messages import ToolDefinition
@@ -20,7 +19,7 @@ FIXED_MODULE_ORDER = (
 
 OPTIONAL_MODULE_ORDER = (
     "custom_instructions",
-    "active_skills",
+    "skills_catalog",
     "long_term_memory",
 )
 
@@ -42,6 +41,7 @@ class PromptContext:
     available_tools: list[ToolDefinition] = field(default_factory=list)
     cwd: str | None = None
     extra_environment: dict[str, str] = field(default_factory=dict)
+    dynamic_context_blocks: list[str] = field(default_factory=list)
 
     @classmethod
     def from_runtime(
@@ -54,6 +54,7 @@ class PromptContext:
         available_tools: list[ToolDefinition] | None = None,
         cwd: str | Path | None = None,
         extra_environment: dict[str, str] | None = None,
+        dynamic_context_blocks: list[str] | None = None,
     ) -> PromptContext:
         return cls(
             workspace_root=str(workspace_root),
@@ -63,6 +64,7 @@ class PromptContext:
             iteration=iteration,
             available_tools=list(available_tools or []),
             extra_environment=dict(extra_environment or {}),
+            dynamic_context_blocks=list(dynamic_context_blocks or []),
         )
 
 
@@ -94,6 +96,18 @@ class ProviderPromptPayload:
     stable_system_text: str
     dynamic_system_messages: list[str] = field(default_factory=list)
     stable_cacheable: bool = True
+
+
+@dataclass(frozen=True)
+class SkillCatalogItem:
+    name: str
+    description: str
+
+
+@dataclass(frozen=True)
+class ActiveSkillEntry:
+    name: str
+    body: str
 
 
 class ModeInjectionState:
@@ -253,6 +267,28 @@ def enhance_tool_definitions(tools: list[ToolDefinition] | None) -> list[ToolDef
     return [enhance_tool_definition(tool) for tool in tools or []]
 
 
+def render_skills_catalog(items: list[SkillCatalogItem]) -> str:
+    if not items:
+        return ""
+    lines = [
+        "## Available Skills",
+        "",
+        *[f"- {item.name}: {item.description}" for item in items],
+        "",
+        'Call the LoadSkill tool with {"name": "<skill_name>"} to activate a skill\'s full SOP and specialized tools before executing it.',
+    ]
+    return "\n".join(lines)
+
+
+def render_active_skills_block(entries: list[ActiveSkillEntry]) -> str:
+    if not entries:
+        return ""
+    lines = ["## Active Skills"]
+    for entry in entries:
+        lines.extend(["", f"### Skill: {entry.name}", "", entry.body.strip()])
+    return "\n".join(lines)
+
+
 def _ordered_modules(modules: list[PromptModule]) -> list[PromptModule]:
     order = {name: index for index, name in enumerate((*FIXED_MODULE_ORDER, *OPTIONAL_MODULE_ORDER))}
     return sorted(modules, key=lambda module: (module.priority, order.get(module.name, 999), module.name))
@@ -274,6 +310,9 @@ def _environment_message(context: PromptContext) -> str:
     ]
     if extras:
         lines.append(extras)
+    for block in context.dynamic_context_blocks:
+        if block.strip():
+            lines.append(block.strip())
     lines.append("</monkeycode_context>")
     return "\n".join(lines)
 

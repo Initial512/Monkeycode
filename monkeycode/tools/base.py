@@ -60,6 +60,10 @@ class Tool(Protocol):
     def policy(self) -> ToolPolicy:
         return ToolPolicy(tool_name=self.name)
 
+    @property
+    def is_system(self) -> bool:
+        return False
+
     def execute(self, arguments: dict[str, Any], context: ToolContext) -> ToolResult:
         ...
 

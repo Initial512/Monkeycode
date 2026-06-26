@@ -31,6 +31,7 @@ async def handle_clear(ui) -> None:
         ui.error("请等待当前任务完成")
         return
     ui.clear_and_new_session()
+    ui.clear_active_skills()
     ui.println("已清空当前会话，开启新 session")
 
 

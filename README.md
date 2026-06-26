@@ -2,7 +2,7 @@
 
 MonkeyCode 是一个使用 Python 实现的终端 AI 编程助手，目标形态类似 Claude Code。启动后进入交互式终端界面，调用配置中的 LLM 后端，并流式打印回复。
 
-当前阶段支持多轮对话、Agent Loop、工具调用、Plan Mode、结构化系统提示、五层权限系统和 MCP 工具接入。
+当前阶段支持多轮对话、Agent Loop、工具调用、Plan Mode、结构化系统提示、五层权限系统、MCP 工具接入和 Skill 技能包。
 
 ## 安装
 
@@ -62,6 +62,7 @@ Plan Mode 允许：
 - `read_file`
 - `find_files`
 - `search_code`
+- `load_skill`
 
 Plan Mode 拒绝：
 - `write_file`
@@ -93,6 +94,150 @@ MonkeyCode 会执行模型请求的工具调用，再把结构化结果回灌给
 - `search_code`: 搜索工作区内文本文件内容，返回文件、行号和匹配行。
 
 所有文件和搜索工具都限制在当前工作区内。命令工具的 `cwd` 也固定为当前工作区，并带有超时控制。
+
+## Skill 技能包
+
+MonkeyCode 支持把可复用的 AI 工作流封装成 Skill。每个 Skill 是一个目录，目录内必须包含 `SKILL.md`，可选包含 `tool.json` 和 `references/`。启动时会加载三层 Skill：
+
+- 内置 Skill：随包分发。
+- 用户级：`~/.monkeycode/skills/<name>/`
+- 项目级：`<workspace>/.monkeycode/skills/<name>/`
+
+同名覆盖优先级为：项目级 > 用户级 > 内置。
+
+当前内置 Skill：
+
+- `/commit`: 分析 git diff 并生成规范的 commit。
+- `/review`: 客观审查代码变更与潜在问题。
+- `/test`: 运行项目测试并分析失败原因。
+
+命令：
+
+- `/skill`: 列出当前已加载的 Skill。
+- `/<skill-name>`: 显式调用某个 Skill。
+- `load_skill`: 内置工具，按名称激活某个 Skill，把完整 SOP 注入后续上下文；该工具允许在 Plan Mode 下使用。
+- `install_skill`: 内置工具，把第三方 Skill 安装到 `~/.monkeycode/skills/`。
+
+`install_skill` 的 `source` 支持四种输入：
+
+- HTTP(S) zip URL，例如 `https://example.com/frontend-design.zip`
+- `file://` URL
+- 本地 `.zip` 路径，例如 `C:\Users\ROG\.monkeycode\tmp\frontend-design.zip`
+- 本地 Skill 目录，例如 `C:\Users\ROG\.monkeycode\tmp\frontend-design`
+
+本地路径支持 `~`、`%USERPROFILE%` 等展开。这个兼容是为了避免 Agent 已经把 Skill 下载或生成到本地后，继续调用 `install_skill` 时因为缺少 `http://` / `https://` 协议而失败。
+
+本轮已验证安装 `frontend-design`：
+
+```text
+C:\Users\ROG\.monkeycode\tmp\frontend-design
+-> C:\Users\ROG\.monkeycode\skills\frontend-design
+```
+
+安装后重新启动 MonkeyCode，或让当前进程触发 Catalog reload 后，`/skill` 应能看到 `frontend-design`。
+
+## Hook 自动化规则
+
+MonkeyCode 支持用 YAML 声明 Hook 规则，在 Agent 生命周期事件发生时自动执行固定动作。规则由三部分组成：
+
+- `event`: 触发事件，必填。
+- `if`: 条件，可省略；省略时事件触发即执行。
+- `action`: 动作，必填。
+
+配置路径按顺序加载：
+
+- 用户级：`~/.monkeycode/hooks.yaml`
+- 项目级：`<workspace>/monkeycode.hooks.yaml`
+- 本地级：`<workspace>/.monkeycode/hooks.local.yaml`
+
+单条规则校验失败时会被跳过并输出 warning，其它合法规则继续生效。没有 Hook 配置时，现有对话、工具、Plan Mode 和权限行为保持不变。
+
+支持事件：
+
+- 会话级：`session.started`、`session.ended`、`session.resumed`、`session.cleared`
+- 轮次级：`turn.started`、`turn.completed`、`turn.error`
+- 消息级：`message.user_received`、`message.assistant_completed`、`message.prompt_before_build`、`message.prompt_after_build`
+- 工具级：`tool.before`、`tool.after`、`tool.error`
+- 系统级：`system.config_loaded`、`system.hooks_loaded`、`system.context_before_compact`、`system.context_after_compact`
+
+条件匹配支持：
+
+- `match: exact`
+- `match: glob`
+- `match: regex`
+- `negate: true`
+- `all` 或 `any` 二选一，不能混用
+
+动作类型：
+
+- `command`: 执行 shell 命令，复用现有 `run_command` 工具和权限系统。
+- `prompt`: 注入提示词。`target: tool_result` 只允许在 `tool.before` 上使用，用于拦截工具并把拒绝原因作为工具结果回灌给模型。
+- `http`: 发送 HTTP 请求并记录响应状态。
+- `subagent`: 当前阶段只返回“尚未接入真实运行”的占位结果。
+
+拦截危险命令示例：
+
+```yaml
+hooks:
+  - id: block-dangerous-command
+    event: tool.before
+    if:
+      all:
+        - field: tool.name
+          match: exact
+          value: run_command
+        - field: tool.arguments.command
+          match: regex
+          value: "(?i)remove-item|rm\\s+-rf"
+    action:
+      type: prompt
+      target: tool_result
+      content: "Hook 拦截：该命令命中项目安全策略，请改用更安全的读取或列出操作。"
+```
+
+Prompt 注入示例：
+
+```yaml
+hooks:
+  - id: inject-project-reminder
+    event: message.user_received
+    action:
+      type: prompt
+      target: next_prompt
+      content: "本项目回答默认使用中文，修改文件前先读取相关上下文。"
+```
+
+HTTP 通知、只跑一次、后台执行和超时示例：
+
+```yaml
+hooks:
+  - id: notify-turn-completed
+    event: turn.completed
+    action:
+      type: http
+      method: POST
+      url: "http://127.0.0.1:9000/hooks"
+      body:
+        source: monkeycode
+    control:
+      background: true
+      timeout_seconds: 2
+
+  - id: announce-session-once
+    event: session.started
+    action:
+      type: command
+      command: "python -c \"print('session started')\""
+    control:
+      once: true
+      timeout_seconds: 3
+```
+
+当前边界：
+
+- SubAgent 动作不启动真实子 Agent。
+- `once` 只在当前进程生命周期内生效，不做持久化。
+- 多条规则按配置层级和文件顺序执行，不支持显式优先级。
 
 ## MCP 工具
 

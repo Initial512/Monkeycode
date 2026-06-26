@@ -3,6 +3,8 @@ from __future__ import annotations
 from typing import Protocol
 
 from monkeycode.events import AgentMode
+from monkeycode.command.skills import SkillSummary
+from monkeycode.messages import ChatMessage
 
 
 class UI(Protocol):
@@ -26,6 +28,22 @@ class UI(Protocol):
     def clear_and_new_session(self) -> None: ...
     def cancel(self) -> None: ...
     def idle(self) -> bool: ...
+    def list_catalog_skills(self) -> list[SkillSummary]: ...
+    def list_active_skills(self) -> list[str]: ...
+    def clear_active_skills(self) -> None: ...
+    def append_assistant_message(self, text: str) -> None: ...
+    def recent_messages(self, n: int) -> list[ChatMessage]: ...
+    def all_messages(self) -> list[ChatMessage]: ...
+    def run_fork_skill(
+        self,
+        name: str,
+        prompt: str,
+        allowed_tools: list[str],
+        fork_context: str,
+        model: str | None,
+    ) -> str: ...
+    def has_catalog_skill(self, name: str) -> bool: ...
+    async def execute_catalog_skill(self, name: str) -> None: ...
 
 
 class NopUI:
@@ -40,6 +58,10 @@ class NopUI:
         self.clear_called = False
         self.cancel_called = False
         self.idle_value = True
+        self.catalog_skills: list[SkillSummary] = []
+        self.active_skill_names: list[str] = []
+        self.appended_assistant_messages: list[str] = []
+        self.fork_result = ""
 
     def println(self, msg: str) -> None:
         self.messages.append(msg)
@@ -100,3 +122,37 @@ class NopUI:
 
     def idle(self) -> bool:
         return self.idle_value
+
+    def list_catalog_skills(self) -> list[SkillSummary]:
+        return list(self.catalog_skills)
+
+    def list_active_skills(self) -> list[str]:
+        return list(self.active_skill_names)
+
+    def clear_active_skills(self) -> None:
+        self.active_skill_names = []
+
+    def append_assistant_message(self, text: str) -> None:
+        self.appended_assistant_messages.append(text)
+
+    def recent_messages(self, n: int) -> list[ChatMessage]:
+        return []
+
+    def all_messages(self) -> list[ChatMessage]:
+        return []
+
+    def run_fork_skill(
+        self,
+        name: str,
+        prompt: str,
+        allowed_tools: list[str],
+        fork_context: str,
+        model: str | None,
+    ) -> str:
+        return self.fork_result
+
+    def has_catalog_skill(self, name: str) -> bool:
+        return any(skill.name == name for skill in self.catalog_skills)
+
+    async def execute_catalog_skill(self, name: str) -> None:
+        return None

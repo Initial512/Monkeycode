@@ -5,6 +5,7 @@ from monkeycode.command.command import Command, Handler, Kind
 from monkeycode.command.completion import CompletionMenu
 from monkeycode.command.dispatch import parse
 from monkeycode.command.registry import Registry
+from monkeycode.command.skills import SkillSummary, register_skills_as_commands, remove_skill_commands
 from monkeycode.command.ui import NopUI, UI
 
 __all__ = [
@@ -14,7 +15,10 @@ __all__ = [
     "Kind",
     "NopUI",
     "Registry",
+    "SkillSummary",
     "UI",
     "parse",
     "register_builtins",
+    "register_skills_as_commands",
+    "remove_skill_commands",
 ]

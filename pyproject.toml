@@ -23,5 +23,8 @@ monkeycode = "monkeycode.cli:main"
 [tool.setuptools.packages.find]
 include = ["monkeycode*"]
 
+[tool.setuptools.package-data]
+"monkeycode.skills.builtin" = ["*/SKILL.md"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

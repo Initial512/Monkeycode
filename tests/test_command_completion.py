@@ -13,7 +13,7 @@ def test_completion_updates_from_prefix() -> None:
     menu.update("/s", registry())
 
     assert menu.active is True
-    assert [item.name for item in menu.items] == ["session", "status"]
+    assert [item.name for item in menu.items] == ["session", "skill", "status"]
 
 
 def test_completion_zero_match_renders_hint() -> None:
@@ -31,7 +31,7 @@ def test_completion_move_and_select() -> None:
 
     menu.move_down()
 
-    assert menu.selected().name == "status"
+    assert menu.selected().name == "skill"
     menu.move_up()
     assert menu.selected().name == "session"
 

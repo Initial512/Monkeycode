@@ -7,7 +7,8 @@ from monkeycode.command.builtin_local import (
     handle_status,
     make_help_handler,
 )
-from monkeycode.command.builtin_prompt import handle_do, handle_review
+from monkeycode.command.builtin_prompt import handle_do
+from monkeycode.command.builtin_skill import handle_skill
 from monkeycode.command.builtin_ui import (
     handle_cancel,
     handle_clear,
@@ -32,8 +33,8 @@ def register_builtins(registry: Registry) -> None:
         Command("permission", "显示当前权限模式", Kind.LOCAL, handle_permission),
         Command("plan", "切换到计划模式", Kind.UI, handle_plan),
         Command("resume", "从历史会话恢复", Kind.UI, handle_resume),
-        Command("review", "注入代码审查请求并开始回复", Kind.PROMPT, handle_review),
         Command("session", "显示当前会话信息", Kind.LOCAL, handle_session),
+        Command("skill", "列出已加载的 Skill", Kind.LOCAL, handle_skill),
         Command("status", "显示当前运行状态", Kind.LOCAL, handle_status),
         Command("cancel", "取消当前任务", Kind.UI, handle_cancel, hidden=True),
         Command("default", "切换到执行模式", Kind.UI, handle_default, hidden=True),
