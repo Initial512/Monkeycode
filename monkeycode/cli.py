@@ -47,6 +47,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=PermissionMode.DEFAULT.value,
         help="Permission mode: Default permissions, Auto-review, or Full access",
     )
+    parser.add_argument(
+        "--resume-session",
+        default=None,
+        help="Resume a MonkeyCode session id from .monkeycode/sessions",
+    )
     return parser
 
 
@@ -83,7 +88,14 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     try:
-        return run_chat_loop(config, provider, tool_executor=tool_executor)
+        return run_chat_loop(
+            config,
+            provider,
+            tool_executor=tool_executor,
+            workspace_root=Path.cwd(),
+            resume_session_id=args.resume_session,
+            enable_local_state=True,
+        )
     finally:
         if tool_executor is not None:
             tool_executor.close()

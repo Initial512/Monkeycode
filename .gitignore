@@ -3,6 +3,9 @@ __pycache__/
 *.egg-info/
 .agents/
 .codex/
+.monkeycode/context/archives/
+.monkeycode/memory/
 .monkeycode/permissions.local.yaml
+.monkeycode/sessions/
 config.yaml
 configs/config.yaml

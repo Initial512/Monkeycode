@@ -1,5 +1,6 @@
 from io import StringIO
 from io import BytesIO, TextIOWrapper
+import json
 import sys
 from types import SimpleNamespace
 
@@ -348,3 +349,46 @@ def test_prints_cache_summary_when_provider_reports_cache_usage() -> None:
 
     assert code == 0
     assert "[cache] openai cached=4" in stdout.getvalue()
+
+
+def test_local_state_writes_session_archive_and_status(tmp_path) -> None:
+    (tmp_path / "MONKEYCODE.md").write_text("project instructions", encoding="utf-8")
+    stdout = StringIO()
+
+    code = run_chat_loop(
+        config(),
+        FakeProvider(),
+        workspace_root=tmp_path,
+        enable_local_state=True,
+        stdin=StringIO("hi\nquit\n"),
+        stdout=stdout,
+    )
+
+    output = stdout.getvalue()
+    assert code == 0
+    assert "[session]" in output
+    assert "instructions=1" in output
+    sessions = list((tmp_path / ".monkeycode" / "sessions").glob("*.jsonl"))
+    assert len(sessions) == 1
+    event_types = [json.loads(line)["type"] for line in sessions[0].read_text(encoding="utf-8").splitlines()]
+    assert "session_started" in event_types
+    assert "user_message" in event_types
+    assert "assistant_message" in event_types
+    assert "session_ended" in event_types
+
+
+def test_resume_missing_session_starts_with_diagnostic(tmp_path) -> None:
+    stdout = StringIO()
+
+    code = run_chat_loop(
+        config(),
+        FakeProvider(),
+        workspace_root=tmp_path,
+        enable_local_state=True,
+        resume_session_id="missing-session",
+        stdin=StringIO("quit\n"),
+        stdout=stdout,
+    )
+
+    assert code == 0
+    assert "restore_diagnostics=1" in stdout.getvalue()

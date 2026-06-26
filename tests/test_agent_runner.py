@@ -6,8 +6,10 @@ import json
 from monkeycode.agent import AgentRunner
 from monkeycode.config import ContextConfig
 from monkeycode.events import AgentConfig, AgentMode, CancellationToken
+from monkeycode.memory import MemoryStore
 from monkeycode.messages import StreamEvent, ToolCall
 from monkeycode.session import ChatSession
+from monkeycode.session_archive import SessionArchive
 from monkeycode.tools import create_default_executor
 
 
@@ -22,6 +24,36 @@ class ScriptedProvider:
         if isinstance(events, Exception):
             raise events
         yield from events
+
+
+class PromptCaptureProvider:
+    def __init__(self) -> None:
+        self.calls = []
+
+    def stream_chat(self, messages, tools=None, *, allow_tool_calls=True, prompt_payload=None):
+        self.calls.append(
+            {
+                "messages": list(messages),
+                "stable_system_text": prompt_payload.stable_system_text,
+                "dynamic_system_messages": list(prompt_payload.dynamic_system_messages),
+            }
+        )
+        yield StreamEvent(type="text_delta", text="ok")
+        yield StreamEvent(type="done")
+
+
+class RecordingMemoryStore:
+    def __init__(self) -> None:
+        self.snapshots = []
+
+    def combined_index(self) -> str:
+        return "- preference: 中文回答"
+
+    def schedule_update(self, provider, snapshot):
+        self.snapshots.append(snapshot)
+        class Done:
+            pass
+        return Done()
 
 
 def tool_call(name: str, arguments: dict, ident: str = "call_1") -> ToolCall:
@@ -110,6 +142,45 @@ def test_agent_runner_records_provider_usage() -> None:
     list(runner.run_turn("hi", ChatSession()))
 
     assert runner.context_manager.estimator._anchor_tokens == 77
+
+
+def test_agent_runner_injects_instructions_and_memory(tmp_path: Path) -> None:
+    (tmp_path / "MONKEYCODE.md").write_text("project rule", encoding="utf-8")
+    store = MemoryStore(tmp_path, tmp_path / "home")
+    store.write_note(scope="user", category="preference", content="偏好中文回答", source_session="s")
+    provider = PromptCaptureProvider()
+    runner = AgentRunner(
+        provider,
+        tool_executor=create_default_executor(tmp_path),
+        memory_store=store,
+        user_home=tmp_path / "home",
+    )
+
+    list(runner.run_turn("hello", ChatSession()))
+
+    prompt = provider.calls[0]["stable_system_text"]
+    assert "project rule" in prompt
+    assert "偏好中文回答" in prompt
+    assert "current user input wins" in prompt
+
+
+def test_agent_runner_appends_jsonl_and_schedules_memory(tmp_path: Path) -> None:
+    archive = SessionArchive.create(tmp_path)
+    memory = RecordingMemoryStore()
+    provider = ScriptedProvider([[StreamEvent(type="text_delta", text="Hi"), StreamEvent(type="done")]])
+    runner = AgentRunner(
+        provider,
+        tool_executor=create_default_executor(tmp_path),
+        session_archive=archive,
+        memory_store=memory,
+    )
+
+    list(runner.run_turn("hello", ChatSession()))
+
+    events = [json.loads(line)["type"] for line in archive.path.read_text(encoding="utf-8").splitlines()]
+    assert "user_message" in events
+    assert "assistant_message" in events
+    assert len(memory.snapshots) == 1
 
 
 def test_agent_runner_continues_after_tool_failure(tmp_path: Path) -> None:

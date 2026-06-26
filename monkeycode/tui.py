@@ -11,9 +11,12 @@ from monkeycode.config import AppConfig
 from monkeycode.context import ContextStatus
 from monkeycode.events import AgentConfig, AgentEvent, AgentMode, CancellationToken
 from monkeycode.errors import MonkeyCodeError
+from monkeycode.instructions import load_project_instructions
+from monkeycode.memory import MemoryStore
 from monkeycode.permissions import HumanDecision, PermissionDecision, PermissionMode, PermissionRequest
 from monkeycode.providers.base import ChatProvider
 from monkeycode.session import ChatSession
+from monkeycode.session_archive import SessionArchive, cleanup_expired_sessions
 from monkeycode.tools.executor import ToolExecutor
 
 EXIT_COMMANDS = {"/exit", "/quit", "exit", "quit"}
@@ -144,8 +147,44 @@ def run_chat_loop(
     tool_executor: ToolExecutor | None = None,
     stdin: TextIO = sys.stdin,
     stdout: TextIO = sys.stdout,
+    workspace_root: Path | None = None,
+    resume_session_id: str | None = None,
+    enable_local_state: bool = False,
 ) -> int:
+    root = (workspace_root or Path.cwd()).resolve()
     session = ChatSession()
+    archive: SessionArchive | None = None
+    memory_store: MemoryStore | None = None
+    startup_status: list[str] = []
+    if enable_local_state:
+        cleanup_count = cleanup_expired_sessions(root)
+        memory_store = MemoryStore(root)
+        instruction_bundle = load_project_instructions(root)
+        startup_status.append(f"instructions={len(instruction_bundle.sources)}")
+        if instruction_bundle.diagnostics:
+            startup_status.append(f"instruction_diagnostics={len(instruction_bundle.diagnostics)}")
+        if cleanup_count:
+            startup_status.append(f"cleaned_sessions={cleanup_count}")
+        if resume_session_id:
+            archive = SessionArchive.open(root, resume_session_id)
+            restore = archive.restore()
+            if restore.messages:
+                session.replace_messages(restore.messages)
+            if restore.diagnostics:
+                startup_status.append(f"restore_diagnostics={len(restore.diagnostics)}")
+            if restore.skipped_bad_lines:
+                startup_status.append(f"skipped_bad_lines={restore.skipped_bad_lines}")
+            if restore.truncated_incomplete_tail:
+                startup_status.append("truncated_incomplete_tail")
+        else:
+            archive = SessionArchive.create(root)
+        startup_status.append(f"session={archive.session_id}")
+        project_index = memory_store.load_index("project")
+        user_index = memory_store.load_index("user")
+        if project_index.strip() or user_index.strip():
+            startup_status.append(
+                f"memory_index={'project' if project_index.strip() else ''}{'+' if project_index.strip() and user_index.strip() else ''}{'user' if user_index.strip() else ''}"
+            )
     mode = AgentMode.EXECUTE
     if tool_executor is not None:
         tool_executor.permission_manager.set_prompter(TuiPermissionPrompter(stdin, stdout))
@@ -159,8 +198,16 @@ def run_chat_loop(
             max_output_chars=(tool_executor.context.max_output_chars if tool_executor else 12000),
         ),
         context_config=config.context,
+        session_archive=archive,
+        memory_store=memory_store,
     )
+    if enable_local_state and resume_session_id and session.messages:
+        status = agent.compact_now(session)
+        if status.changed or status.error_message:
+            startup_status.append("restored_context_checked")
     _write_text(stdout, render_startup_banner(config))
+    if startup_status:
+        _write_text(stdout, f"[session] {' '.join(startup_status)}\n")
     stdout.flush()
 
     while True:
@@ -168,6 +215,8 @@ def run_chat_loop(
         stdout.flush()
         user_input = _read_user_input(stdin, stdout, mode, tool_executor)
         if user_input == "":
+            if archive is not None:
+                archive.end()
             _write_text(stdout, "\n")
             stdout.flush()
             return 0
@@ -184,6 +233,8 @@ def run_chat_loop(
             continue
         command = content.lower()
         if command in EXIT_COMMANDS:
+            if archive is not None:
+                archive.end()
             return 0
         if command in PLAN_COMMANDS:
             mode = AgentMode.PLAN

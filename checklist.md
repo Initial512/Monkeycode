@@ -1,101 +1,118 @@
-# MonkeyCode 上下文管理验收清单
+﻿# slash命令体系 Checklist​
+​
+> 每一项通过运行代码或观察行为来验证，聚焦系统行为；不依赖具体实现细节。​
+​
+## 实现完整性​
+​
+- [ ] /help 输出含 12 条命令名/描述(验证:`pytest -k test_register_builtins_all_registered tests/test_command_builtins.py` 绿 + tmux 场景 A2)​
+- [ ] /plan 不调用 `conv.add_user`、不触发 LLM 回合(验证:`pytest -k test_tui_dispatch_plan_local_only tests/test_tui.py` 绿)​
+- [ ] /do 触发 LLM 回合且写入会话存档(验证:`pytest -k test_tui_dispatch_do_injects_and_sends tests/test_tui.py` 绿 + tmux 场景 D2 后 `tail -3 $SESSIONS_DIR/<latest>.jsonl` 含新增 `"role":"user"` 记录)​
+- [ ] `register_builtins(reg)` 注册了恰好 12 条命令(验证:`pytest -k test_register_builtins_all_registered tests/test_command_builtins.py` 绿)​
+- [ ] 12 条命令的名字完整、命令名全小写、互不重复(验证:同上 + 看 test 断言列表)​
+​
+## 注册中心行为​
+​
+- [ ] 名字冲突立即 `raise RuntimeError`;异常消息含具体冲突名(验证:`pytest -k test_register_duplicate_name tests/test_command_registry.py` 绿)​
+- [ ] 别名冲突立即 `raise RuntimeError`;异常消息含具体冲突别名(验证:`pytest -k test_register_duplicate_alias tests/test_command_registry.py` 绿)​
+- [ ] `visible()` 返回按 name 字典序排序的可见命令(验证:`pytest -k test_visible_sorted tests/test_command_registry.py` 绿)​
+- [ ] `prefix_match("/s")` 仅命中以 "s" 开头的命令名,不含别名匹配、不含描述匹配(验证:`pytest -k test_prefix_match tests/test_command_registry.py` 绿)​
+- [ ] `parse("/Help")` 返回 `("help", True)`;`parse("")` 与 `parse("hello")` 返回 `("", False)`;`parse("/help xx")` 返回 `("", True)`(尾随参数让 lookup miss 走未命中分支);`parse("/ /help")` 返回 `("", True)`(验证:`pytest -k test_parse tests/test_command_dispatch.py` 绿)​
+​
+## 命令分发与三类执行​
+​
+- [ ] 提交 `/help` 后输出 12 行命令名/描述,且不调用 `conv.add_user`、不触发 LLM 回合(验证:`pytest -k test_tui_dispatch_help_lists_all_builtins tests/test_tui.py` 绿)​
+- [ ] 提交未知命令 `/foobar` 后输出文本含子串 "未知命令" 与 "/help" 两个关键字;不触发 LLM 回合(验证:`pytest -k test_tui_unknown_slash_command_friendly tests/test_tui.py` 绿)​
+- [ ] 提交 `/Help`(大小写混合)与 `/help` 行为一致(验证:`pytest -k test_tui_dispatch_case_insensitive tests/test_tui.py` 绿)​
+- [ ] 空字符串/纯空白字符提交时既不进 LLM 也不进分发器(验证:人工跑 tmux 场景"空回车"看无任何输出新增)​
+- [ ] /do 提交后会向 `conv.add_user` 追加文本"请按上面的计划开始执行。"且立即触发 LLM 回合(验证:`pytest -k test_tui_dispatch_do_injects_and_sends tests/test_tui.py` 绿 或 tmux 场景观察)​
+- [ ] /review 提交后会向 `conv.add_user` 追加文本含子串"审查"且立即触发 LLM 回合(验证:同上)​
+- [ ] /compact 在 `IDLE` 触发 `Agent.run_force_compact`;非 idle 状态打印"请等待当前任务完成"(验证:既有 test_tui_slash_compact_routes_to_command 迁移版 + 非 idle 情况新加用例)​
+- [ ] handler 抛异常时,用户看到 `error_block` 文案(验证:在单测中 mock 一个抛异常的 handler,断言 `app._pending_println` 含 `ERROR` 前缀)​
+​
+## 12 条命令的具体输出​
+​
+- [ ] /help 输出包含完整字符串 `/help`、`/status`、`/memory`、`/permission`、`/session`、`/clear`、`/review`、`/exit`、`/plan`、`/do`、`/compact`、`/resume` 共 12 个名字(验证:tmux 场景截屏 grep)​
+- [ ] /status 输出按顺序包含 6 行,每行 key 分别为 `Mode:`、`Tokens:`、`Tools:`、`Memories:`、`Model:`、`Directory:`(验证:`tmux capture-pane -p` 后按行 grep)​
+- [ ] /memory 输出在 `MEMORY.md` 存在时至少列出 "MEMORY.md" 这个文件名(验证:tmux 场景观察)​
+- [ ] /permission 输出当前 mode 的 `value`(default/plan/acceptEdits/bypassPermissions 之一)(验证:tmux 场景对照状态栏徽章)​
+- [ ] /session 输出至少 2 行,key 分别为 `Session:` 与 `Path:`(验证:tmux 场景截屏 grep)​
+- [ ] /clear 后状态栏 Tokens 区域消失或显示 0;旧会话 JSONL 文件仍在磁盘上(验证:tmux 场景 + `ls $SESSIONS_DIR/`)​
+​
+## 自动补全菜单
 
-## 配置检查
-
-- [ ] 未配置 `context` 时，MonkeyCode 使用默认上下文管理配置。
-  - 通过标准：配置单测断言默认窗口、余量、阈值和归档目录全部符合设计值。
-- [ ] 配置文件中的 `context` 段可以覆盖默认值。
-  - 通过标准：配置单测断言覆盖后的值进入 Agent 初始化。
-- [ ] 非法上下文配置会返回明确错误。
-  - 通过标准：非法数值不会静默回退，错误信息指向对应配置字段。
-
-## 轻量预防检查
-
-- [ ] 单个超阈值工具结果会被归档。
-  - 通过标准：会话历史中的对应 `tool` 消息只保留预览、`archive_path` 和重新读取提示。
-- [ ] 归档文件包含完整工具结果。
-  - 通过标准：使用 UTF-8 读取归档 JSON，可以看到完整 `ToolResult.to_dict()` 内容。
-- [ ] 多个工具结果合计超阈值时，优先归档较大的结果。
-  - 通过标准：单测构造大、中、小三个结果，断言归档顺序从大到小。
-- [ ] 未超阈值工具结果不被归档。
-  - 通过标准：历史内容保持原工具结果 JSON。
-- [ ] 归档后的工具消息仍保留原 `tool_call_id`。
-  - 通过标准：provider 请求前的消息仍能和上一条 assistant tool call 对应。
-
-## 重量兜底检查
-
-- [ ] 长历史接近窗口上限时会触发摘要。
-  - 通过标准：假 provider 收到摘要请求，原历史较早部分被结构化摘要替换。
-- [ ] 近期原文被保留。
-  - 通过标准：尾部保留约 `10000` token；不足时至少保留 `5` 条消息。
-- [ ] 摘要请求不允许工具调用。
-  - 通过标准：假 provider 记录到 `tools` 为空或未传入，`allow_tool_calls=False`。
-- [ ] 摘要包含固定结构。
-  - 通过标准：摘要文本包含当前目标、已完成事实、关键决策、未完成事项、重要文件/路径、归档索引、风险和下一步建议。
-- [ ] 压缩后追加边界消息。
-  - 通过标准：历史中可观察到提示模型需要细节时重新读取文件或归档，不得凭摘要脑补代码。
-- [ ] 摘要失败不破坏原历史。
-  - 通过标准：假 provider 抛错后，会话消息与压缩前一致。
-- [ ] 摘要连续失败 3 次后熔断。
-  - 通过标准：第 4 次不会继续发起摘要请求，并返回可观察状态。
-
-## 手动触发检查
-
-- [ ] `/compact` 可以触发手动压缩。
-  - 通过标准：TUI 单测输入 `/compact`，调用上下文管理器手动入口。
-- [ ] 手动触发使用 `3000` token 安全余量。
-  - 通过标准：单测断言手动路径传入手动余量，而不是自动余量。
-- [ ] 手动压缩输出简短状态。
-  - 通过标准：终端输出说明已压缩、无需压缩、摘要失败或熔断，不打印完整归档 JSON。
-
-## 集成检查
-
-- [ ] 每次 provider 请求前执行上下文管理。
-  - 通过标准：AgentRunner 单测断言 provider 收到的是压缩后的历史。
-- [ ] provider usage 会更新估算锚点。
-  - 通过标准：收到 usage 事件后，后续估算使用该 usage。
-- [ ] OpenAI provider 现有请求格式不回退。
-  - 通过标准：现有 OpenAI provider 测试全部通过。
-- [ ] Anthropic provider 现有请求格式不回退。
-  - 通过标准：现有 Anthropic provider 测试全部通过。
-- [ ] Plan Mode 权限边界不回退。
-  - 通过标准：Plan Mode 仍只允许读类工具，MCP 工具仍被拒绝。
-- [ ] MCP 工具结果也可以被上下文管理处理。
-  - 通过标准：MCP 工具包装后的 `ToolResult` 能进入轻量归档判断。
-
-## 错误路径和边界场景
-
-- [ ] 归档目录不存在时会自动创建。
-  - 通过标准：压缩后目录和归档文件存在。
-- [ ] 归档写入失败时不丢失工具结果。
-  - 通过标准：历史保留原工具结果或返回明确错误，不写入半截压缩消息。
-- [ ] 没有 usage 的情况下仍可估算。
-  - 通过标准：字符数估算路径可触发压缩判断。
-- [ ] 已归档工具结果不会重复归档。
-  - 通过标准：第二次请求前不会为同一条消息生成新归档。
-- [ ] 用户近期原始消息不会被轻量预防压缩。
-  - 通过标准：仅工具结果被轻量归档。
-
-## 必须运行的验证命令
-
-- [ ] `python -m pytest tests/test_context_estimator.py tests/test_context_archiver.py tests/test_context_compactor.py`
-  - 通过标准：全部通过。
-- [ ] `python -m pytest tests/test_agent_runner.py tests/test_tui.py tests/test_config.py`
-  - 通过标准：全部通过。
-- [ ] `python -m pytest`
-  - 通过标准：全量测试通过。
-- [ ] `git diff --check`
-  - 通过标准：无 whitespace 错误。
-
-## 端到端场景
-
-- [ ] 启动 MonkeyCode 后输入一个会触发工具读取大量内容的真实请求。
-  - 通过标准：终端显示工具调用完成，并显示简短压缩状态。
-- [ ] 对话继续追问归档内容细节。
-  - 通过标准：模型根据边界消息选择重新读取 `archive_path`，而不是直接凭摘要编造。
-- [ ] 输入 `/compact` 手动触发压缩。
-  - 通过标准：终端显示手动压缩状态，后续对话仍能继续。
-- [ ] 对照本 checklist 逐项记录实际证据。
-  - 通过标准：每项通过都有命令输出、终端观察或可复现步骤作为证据。
-- [ ] 若当前 Windows PowerShell 没有 `tmux`，记录 `tmux -V` 的原始错误，并使用 PowerShell/Python 等价 E2E 验证补足。
-  - 通过标准：报告中说明 tmux 不可用原因，并给出替代 E2E 输出。
+## 自动补全菜单​
+​
+- [ ] 输入框首字符输入 `/` 后,菜单立即激活并显示 12 条候选(验证:tmux 场景按 `/` 后 `capture-pane`)​
+- [ ] 继续输入 `s`(输入框为 `/s`)后,菜单只剩 /session 和 /status(验证:tmux 场景)​
+- [ ] 把输入框清空(全部退格)后菜单立即消失(验证:tmux 场景)​
+- [ ] 按 ↓ 高亮下移、↑ 高亮上移;按 ESC 菜单消失且输入框文本保留(验证:tmux 场景)​
+- [ ] 高亮 /status 后按回车,菜单消失、/status 立即执行、输入框清空(验证:tmux 场景)​
+- [ ] 高亮 /session 后按 Tab,菜单消失、/session 立即执行(验证:tmux 场景)​
+- [ ] 按 `/` 显示 12 条候选时,菜单可见行数 ≤ 8;按 ↓ 越过第 8 行后下方候选滚入视野​
+- [ ] 菜单不显示 `hidden=True` 的命令(本期没有 hidden 命令;通过单测验证机制:在 test_command_registry 中注册一条 `hidden=True` 看 `visible()` 不含它)​
+​
+## 集成​
+​
+- [ ] /help、未命中提示、`prompt.READY_HINT` 三处均不出现硬编码命令清单(验证:`grep -rE "/(exit|plan|do|compact|resume|help|clear|review|status|memory|permission|session)" src/Monkeycode/prompt.py src/Monkeycode/tui/commands.py` 应只在新分发器代码内出现一次类型常量)​
+- [ ] 状态栏左侧 mode 徽章渲染与本 spec 实施前完全一致(验证:`git diff main -- src/Monkeycode/tui/view.py | grep -E "(mode_label|mode_status_style|status_bar)"` 应无内部逻辑变更)​
+- [ ] /resume、/compact 沿用 ch09 的 `SessionState.IDLE` 限制(验证:T10 后跑既有 ch09 验收场景一遍)​
+​
+## 编译与测试​
+​
+- [ ] `python -m Monkeycode` 在合法配置下能正常启动 TUI​
+- [ ] `pytest -q` 全部通过​
+- [ ] `ruff check .` 无告警​
+- [ ] `ruff format --check .` 通过(或本地 `ruff format .` 已统一格式)​
+- [ ] (可选)`mypy src/Monkeycode` 通过​
+​
+## 启动期冲突检测​
+​
+- [ ] 在 `builtins.py` 中临时把某条命令注册两次,`python -m Monkeycode` 立即抛 `RuntimeError` 退出,异常文本含具体冲突的命令名(验证:人工临时改动 + 跑 Monkeycode + 还原)​
+​
+## 端到端场景(tmux 实跑)​
+​
+> 验证目标:在真实 tmux 会话内运行 Monkeycode 进程,按 plan/spec 描述跑完整流程。​
+> 准备:`uv sync`(或 `pip install -e ".[dev]"`);开一个 `~/.Monkeycode/memory/MEMORY.md` 保证 /memory 至少能列一条;`SESSIONS_DIR=$PWD/.Monkeycode/sessions`(按 Monkeycode 实际默认目录;如未自定义则使用 `${MonkeyCODE_HOME:-$PWD/.Monkeycode}/sessions`)。​
+​
+### 场景 A: 启动与 /help- [ ] **A1** 启动会话:`tmux new-session -d -s Monkeyspec -x 200 -y 50 "uv run Monkeycode 2>/tmp/Monkeycode.err"`;`sleep 2`;`tmux capture-pane -t Monkeyspec -p | grep -E "(MonkeyCode|Send a message|DEFAULT|PLAN|default|plan)"` 至少命中 2 个关键字​
+- [ ] **A2** 跑 /help:`tmux send-keys -t Monkeyspec '/help' Enter`;`sleep 1`;`tmux capture-pane -t Monkeyspec -p | head -30` 含 /clear、/compact、/do、/exit、/help、/memory、/permission、/plan、/resume、/review、/session、/status 全部 12 个名字,且按字典序排列​
+​
+### 场景 B: 纯本地命令- [ ] **B1** /status:`tmux send-keys -t Monkeyspec '/status' Enter`;`sleep 1`;capture 含 `Mode:` `Tokens:` `Tools:` `Memories:` `Model:` `Directory:` 6 行 key 名;Mode 值与状态栏徽章一致​
+- [ ] **B2** /permission:`tmux send-keys -t Monkeyspec '/permission' Enter`;capture 输出含当前 mode 的 `value` (例如 `default` 或 `plan`)​
+- [ ] **B3** /memory:`tmux send-keys -t Monkeyspec '/memory' Enter`;capture 至少有 1 行文件名,无报错​
+- [ ] **B4** /session:`tmux send-keys -t Monkeyspec '/session' Enter`;capture 含 `Session:` 与 `Path:` 两行 key​
+- [ ] **B5** /help、/status、/permission、/memory、/session 跑完后状态栏 Tokens 计数保持 0 in / 0 out(纯本地不消耗 token)​
+​
+### 场景 C: 自动补全菜单- [ ] **C1** 仅按 `/`:`tmux send-keys -t Monkeyspec '/'`;`sleep 0.3`;capture 看到补全菜单含 12 条候选,在输入框下方​
+- [ ] **C2** 继续按 `s`:`tmux send-keys -t Monkeyspec 's'`;capture 看到菜单只剩 /session 和 /status​
+- [ ] **C3** 按 ↓ 切高亮后回车执行次条命令:`tmux send-keys -t Monkeyspec Down Enter`;capture 出现次条命令(如 /status)的特征输出 `Mode:`,反向证明高亮已切换​
+- [ ] **C4** 按 Enter 执行:`tmux send-keys -t Monkeyspec Enter`;capture 看到 /status 的 6 字段输出(高亮是 /status 时)​
+- [ ] **C5** 输入 `/s` 后按 ESC:`tmux send-keys -t Monkeyspec '/s' Escape`;`tmux capture-pane -t Monkeyspec -p | tail -5` 输入框行(带 ╭─╯ 或边框的行)含 `/s` 字面且无命令执行输出​
+- [ ] **C6** 把 `/s` 全部删空:`tmux send-keys -t Monkeyspec BSpace BSpace`;capture 看到菜单消失​
+​
+### 场景 D: 影响界面命令- [ ] **D1** /plan 切到 PLAN:`tmux send-keys -t Monkeyspec '/plan' Enter`;`tmux capture-pane -t Monkeyspec -p | tail -1 | grep -i "plan"` 命中​
+- [ ] **D2** /do 切回 DEFAULT 并触发 AI 回复:`tmux send-keys -t Monkeyspec '/do' Enter`;`sleep 5`(等流式开始);capture 状态栏左侧变 DEFAULT、scrollback 出现 AI 回复内容​
+- [ ] **D3** /compact 强制压缩:`tmux send-keys -t Monkeyspec '/compact' Enter`;`sleep 5`;capture 看到 Compact 进度 notice、压缩完成后状态栏 Tokens 计数显著下降(或归零)​
+- [ ] **D4** /clear 开新 session:记录当前 `ls $SESSIONS_DIR/` 的文件数 N;`tmux send-keys -t Monkeyspec '/clear' Enter`;capture 看到 "已清空当前会话,开启新 session" 类似 notice;`ls $SESSIONS_DIR/` 文件数变为 N+1(旧会话保留 + 新会话开启)​
+​
+### 场景 E: 提示词命令- [ ] **E1** /review 注入审查请求:`tmux send-keys -t Monkeyspec '/review' Enter`;`sleep 5`;capture 状态栏进入流式 + AI 开始回复;检查最新 session JSONL 文件:`tail -3 $SESSIONS_DIR/<latest>.jsonl` 含一条 `"role":"user"` 且文本含"审查"关键字​
+​
+### 场景 F: /resume 恢复旧会话(集成 D4 后续)- [ ] **F1** 在 D4 之后,`tmux send-keys -t Monkeyspec '/resume' Enter`;capture 看到会话列表(`SessionState.RESUMING`);使用 ↓ 选中 D4 之前的旧会话,Enter;`sleep 2`;capture 看到旧会话的 scrollback 内容已重新出现 + 状态栏 Tokens 计数为旧会话累计值(会话文件位于 `$SESSIONS_DIR/`)​
+- [ ] **F2** 空回车验证见 G2;纯空白字符(全空格 + 回车)见 G2 同场景​
+​
+### 场景 G: 未命中与异常- [ ] **G1a** 发命令前 baseline:`tmux capture-pane -p -t Monkeyspec | grep -E "Tokens" > /tmp/g1_before.txt`​
+- [ ] **G1b** 发未知命令:`tmux send-keys -t Monkeyspec '/foobar' Enter`;`sleep 2`​
+- [ ] **G1c** capture 后断言(a)`tmux capture-pane -p -t Monkeyspec` 含 "未知命令" 与 "/help" 两个关键字、(b)`tmux capture-pane -p -t Monkeyspec | grep -E "Tokens"` 与 `/tmp/g1_before.txt` 完全一致、(c)capture 中无 AI 回复块标志(没有 assistant role 输出)、(d)`tail -3 $SESSIONS_DIR/<latest>.jsonl | grep -E '"role":"assistant"'` 无新增​
+- [ ] **G2** 仅按 Enter(空回车)与纯空白字符(全空格 + 回车):`tmux send-keys -t Monkeyspec Enter`;`tmux send-keys -t Monkeyspec ' ' Enter`;capture 无新增 notice、无新 user 消息​
+​
+### 场景 H: 启动期冲突检测- [ ] **H1** 临时编辑 `src/Monkeycode/command/builtins.py`,把 /help 命令再注册一次同名;`python -m Monkeycode 2>&1 | head -10`;输出含 "RuntimeError" 与 "help"(或具体冲突文本);还原 builtins.py​
+​
+### 场景收尾- [ ] **/exit 端到端验证**:`tmux send-keys -t Monkeyspec '/exit' Enter`;`sleep 1`;`tmux has-session -t Monkeyspec 2>&1` 应报 "can't find session"​
+- [ ] **错误日志可观察**:`wc -l < /tmp/Monkeycode.err` 输出为 0 或仅含白名单 info 行​
+- [ ] 关闭测试会话(若 /exit 未成功):`tmux kill-session -t Monkeyspec 2>/dev/null || true`​
+- [ ] 所有截屏证据复制到本任务的端到端验证报告里(每个场景至少 1 张 capture 输出)​
+​
+## 完成准则​
+​
+- 上面所有 checkbox 全部勾选,且每一项的"验证"步骤已实际执行并记录证据​
+- `git status` 无未跟踪/未提交的临时调试改动(冲突检测的 builtins.py 临时改动已还原)

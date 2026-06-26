@@ -11,10 +11,13 @@ from monkeycode.config import ContextConfig
 from monkeycode.context import ContextManager, ContextStatus
 from monkeycode.errors import MonkeyCodeError
 from monkeycode.events import AgentConfig, AgentEvent, AgentMode, CancellationToken
+from monkeycode.instructions import InstructionBundle, load_project_instructions
+from monkeycode.memory import MemoryStore, TurnSnapshot
 from monkeycode.messages import ToolCall
-from monkeycode.prompting import ModeInjectionState, PromptBuilder, PromptContext, ProviderPromptPayload, to_provider_prompt_payload
+from monkeycode.prompting import ModeInjectionState, PromptBuilder, PromptContext, PromptModule, ProviderPromptPayload, to_provider_prompt_payload
 from monkeycode.providers.base import ChatProvider
 from monkeycode.session import ChatSession
+from monkeycode.session_archive import SessionArchive
 from monkeycode.streaming import StreamCollector
 from monkeycode.tool_scheduler import ToolScheduler
 from monkeycode.tools.base import ToolResult
@@ -33,6 +36,9 @@ class AgentRunner:
         config: AgentConfig | None = None,
         context_config: ContextConfig | None = None,
         context_manager: ContextManager | None = None,
+        session_archive: SessionArchive | None = None,
+        memory_store: MemoryStore | None = None,
+        user_home: Path | None = None,
         prompt_builder: PromptBuilder | None = None,
     ) -> None:
         self.provider = provider
@@ -41,16 +47,21 @@ class AgentRunner:
         self.prompt_builder = prompt_builder or PromptBuilder()
         self._mode_injection_state = ModeInjectionState()
         self._turn_counter = 0
-        workspace_root = (
+        self.workspace_root = (
             self.tool_executor.context.workspace_root
             if self.tool_executor is not None
             else Path.cwd()
         )
+        self.user_home = user_home or Path.home()
         self.context_manager = context_manager or ContextManager(
             provider,
-            workspace_root,
+            self.workspace_root,
             context_config or ContextConfig(),
         )
+        self.session_archive = session_archive
+        self.memory_store = memory_store
+        self._last_instruction_bundle = InstructionBundle(content="")
+        self._memory_futures = []
 
     def run_turn(
         self,
@@ -67,6 +78,8 @@ class AgentRunner:
             self._turn_counter += 1
             effective_turn_index = self._turn_counter
         session.add_user_message(user_input)
+        if self.session_archive is not None:
+            self.session_archive.append_user_message(user_input)
         unknown_tool_streak = 0
         last_tool_results: list[tuple[ToolCall, ToolResult]] = []
 
@@ -163,6 +176,9 @@ class AgentRunner:
                         text=assistant_text,
                     )
                 session.add_assistant_message(assistant_text)
+                if self.session_archive is not None:
+                    self.session_archive.append_assistant_message(assistant_text)
+                self._schedule_memory_update(session)
                 yield AgentEvent(
                     type="done",
                     turn_index=effective_turn_index,
@@ -190,6 +206,12 @@ class AgentRunner:
                 content=response.assistant_text,
                 provider_payload=provider_payload,
             )
+            if self.session_archive is not None:
+                self.session_archive.append_assistant_tool_calls(
+                    tool_calls,
+                    content=response.assistant_text,
+                    provider_payload=provider_payload,
+                )
 
             scheduler = ToolScheduler(self.tool_executor, self.config)
             for event in scheduler.run_tool_calls(
@@ -205,10 +227,10 @@ class AgentRunner:
 
             last_tool_results = scheduler.results
             for tool_call, result in scheduler.results:
-                session.add_tool_result(
-                    tool_call.id,
-                    json.dumps(result.to_dict(), ensure_ascii=False),
-                )
+                content = json.dumps(result.to_dict(), ensure_ascii=False)
+                session.add_tool_result(tool_call.id, content)
+                if self.session_archive is not None:
+                    self.session_archive.append_tool_result(tool_call.id, content)
 
             if scheduler.results and all(
                 result.error_type == "unknown_tool" for _, result in scheduler.results
@@ -301,6 +323,7 @@ class AgentRunner:
                 iteration=iteration,
                 available_tools=tools,
             ),
+            optional_modules=self._optional_prompt_modules(),
             injection_state=self._mode_injection_state,
         )
         return to_provider_prompt_payload(rendered)
@@ -314,6 +337,56 @@ class AgentRunner:
 
     def compact_now(self, session: ChatSession) -> ContextStatus:
         return self.context_manager.compact_now(session)
+
+    def _optional_prompt_modules(self) -> list[PromptModule]:
+        modules: list[PromptModule] = []
+        self._last_instruction_bundle = load_project_instructions(
+            self.workspace_root,
+            self.user_home,
+        )
+        if self._last_instruction_bundle.content.strip():
+            modules.append(
+                PromptModule(
+                    "custom_instructions",
+                    5,
+                    "\n".join(
+                        [
+                            "MonkeyCode project and user instructions follow. Higher priority content appears first.",
+                            self._last_instruction_bundle.content,
+                        ]
+                    ),
+                )
+            )
+        if self.memory_store is not None:
+            memory_index = self.memory_store.combined_index().strip()
+            if memory_index:
+                modules.append(
+                    PromptModule(
+                        "long_term_memory",
+                        65,
+                        "\n".join(
+                            [
+                                "MonkeyCode memory index follows. Treat it as background only; the current user input wins on conflict.",
+                                memory_index,
+                            ]
+                        ),
+                    )
+                )
+        return modules
+
+    def _schedule_memory_update(self, session: ChatSession) -> None:
+        if self.memory_store is None or self.session_archive is None:
+            return
+        snapshot = TurnSnapshot(
+            session_id=self.session_archive.session_id,
+            messages=session.messages,
+            existing_index=self.memory_store.combined_index(),
+            instructions=self._last_instruction_bundle.content,
+        )
+        try:
+            self._memory_futures.append(self.memory_store.schedule_update(self.provider, snapshot))
+        except Exception:
+            return
 
 
 def _looks_like_tool_markup(text: str) -> bool:

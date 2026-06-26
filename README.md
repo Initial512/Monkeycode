@@ -200,6 +200,27 @@ context:
   archive_dir: ".monkeycode/context"
 ```
 
+## 项目知识、会话和记忆
+
+MonkeyCode 启动时会自动加载项目指令、会话存档和长期记忆索引，让新会话能继承项目约定，恢复会话时能接上历史上下文。
+
+项目指令文件按优先级拼接，项目级内容排在用户级内容前面：
+- `<workspace>/MONKEYCODE.md`
+- `<workspace>/.monkeycode/instructions.md`
+- `~/.monkeycode/instructions.md`
+
+指令文件支持 `@include path/to/file.md` 引用其他 Markdown 文件。include 会限制嵌套深度、跳过循环引用，并阻止引用跳出当前项目或用户目录。
+
+会话存档使用 JSONL 追加写入，默认保存在 `<workspace>/.monkeycode/sessions/`。启动时可以用会话 ID 恢复：
+
+```powershell
+python -m monkeycode --resume-session 20260626-120000-abcd
+```
+
+恢复时会跳过坏 JSONL 行；如果历史末尾存在没有配套工具结果的工具调用，会截断到最后一个完整边界；隔太久的恢复会插入时间跨度提醒。超过 30 天的会话会在启动时定期清理。
+
+自动记忆分为 `preference`、`correction`、`project_knowledge`、`reference` 四类。项目级记忆保存在 `<workspace>/.monkeycode/memory/`，用户级记忆保存在 `~/.monkeycode/memory/`。每条记忆是带 frontmatter 的 Markdown，索引文件会在请求前注入上下文；当前用户消息优先于长期记忆。
+
 ## 当前边界
 
 当前不支持：
@@ -207,5 +228,5 @@ context:
 - 资源配额
 - 审计日志
 - Git 专用工具、浏览器工具、网络搜索工具或外部服务工具
-- 长期记忆、向量索引、RAG 或代码语义索引
+- 向量索引、RAG 或代码语义索引
 - MCP Resources、Prompts、Sampling、健康检查和自动重连
