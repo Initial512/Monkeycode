@@ -7,10 +7,12 @@ from types import SimpleNamespace
 import pytest
 
 import monkeycode.tui as tui
+from monkeycode import prompts
 from monkeycode.config import AppConfig, SecretValue
 from monkeycode.errors import AuthenticationError
 from monkeycode.messages import StreamEvent
 from monkeycode.permissions import PermissionMode
+from monkeycode.session_archive import SessionArchive
 from monkeycode.tools import create_default_executor
 from monkeycode.tui import render_startup_banner, run_chat_loop
 
@@ -43,7 +45,11 @@ class EmojiProvider:
 
 
 class CacheProvider:
+    def __init__(self) -> None:
+        self.calls = []
+
     def stream_chat(self, messages, *, prompt_payload=None):
+        self.calls.append(list(messages))
         yield StreamEvent(
             type="usage",
             usage={"total_tokens": 10},
@@ -280,7 +286,8 @@ def test_windows_console_shift_tab_cycles_permission_without_enter(monkeypatch, 
     output = stdout.getvalue()
     assert code == 0
     assert provider.calls == []
-    assert "[permissions] Auto-review" in output
+    assert "[permissions]" not in output
+    assert "\r\033[2KYou [Auto-review] > quit" in output
     assert executor.permission_manager.mode == PermissionMode.STRICT
 
 
@@ -307,7 +314,8 @@ def test_windows_console_vt_shift_tab_cycles_permission(monkeypatch, tmp_path) -
     output = stdout.getvalue()
     assert code == 0
     assert provider.calls == []
-    assert "[permissions] Auto-review" in output
+    assert "[permissions]" not in output
+    assert "\r\033[2KYou [Auto-review] > quit" in output
     assert executor.permission_manager.mode == PermissionMode.STRICT
 
 
@@ -351,7 +359,7 @@ def test_prints_cache_summary_when_provider_reports_cache_usage() -> None:
     assert "[cache] openai cached=4" in stdout.getvalue()
 
 
-def test_local_state_writes_session_archive_and_status(tmp_path) -> None:
+def test_local_state_writes_session_archive_without_startup_status(tmp_path) -> None:
     (tmp_path / "MONKEYCODE.md").write_text("project instructions", encoding="utf-8")
     stdout = StringIO()
 
@@ -366,8 +374,8 @@ def test_local_state_writes_session_archive_and_status(tmp_path) -> None:
 
     output = stdout.getvalue()
     assert code == 0
-    assert "[session]" in output
-    assert "instructions=1" in output
+    assert "[session]" not in output
+    assert "已就绪" not in output
     sessions = list((tmp_path / ".monkeycode" / "sessions").glob("*.jsonl"))
     assert len(sessions) == 1
     event_types = [json.loads(line)["type"] for line in sessions[0].read_text(encoding="utf-8").splitlines()]
@@ -391,4 +399,186 @@ def test_resume_missing_session_starts_with_diagnostic(tmp_path) -> None:
     )
 
     assert code == 0
-    assert "restore_diagnostics=1" in stdout.getvalue()
+    output = stdout.getvalue()
+    assert "restore_diagnostics=1" not in output
+    assert "[session]" not in output
+
+
+def test_help_lists_builtins_without_calling_provider() -> None:
+    provider = FakeProvider()
+    stdout = StringIO()
+
+    code = run_chat_loop(config(), provider, stdin=StringIO("/help\nquit\n"), stdout=stdout)
+
+    output = stdout.getvalue()
+    assert code == 0
+    assert provider.calls == []
+    for name in ["/clear", "/compact", "/do", "/exit", "/help", "/memory", "/permission", "/plan", "/resume", "/review", "/session", "/status"]:
+        assert name in output
+    assert "/default" not in output
+
+
+def test_unknown_slash_command_does_not_call_provider() -> None:
+    provider = FakeProvider()
+    stdout = StringIO()
+
+    code = run_chat_loop(config(), provider, stdin=StringIO("/foobar\nquit\n"), stdout=stdout)
+
+    assert code == 0
+    assert provider.calls == []
+    assert "未知命令" in stdout.getvalue()
+
+
+def test_slash_dispatch_is_case_insensitive() -> None:
+    provider = FakeProvider()
+    stdout = StringIO()
+
+    code = run_chat_loop(config(), provider, stdin=StringIO("/Help\nquit\n"), stdout=stdout)
+
+    assert code == 0
+    assert provider.calls == []
+    assert "/status" in stdout.getvalue()
+
+
+def test_status_memory_permission_and_session_commands(tmp_path) -> None:
+    provider = CacheProvider()
+    memory_root = tmp_path / ".monkeycode" / "memory"
+    (memory_root / "preference").mkdir(parents=True)
+    (memory_root / "preference" / "note.md").write_text("note", encoding="utf-8")
+    stdout = StringIO()
+
+    code = run_chat_loop(
+        config(),
+        provider,
+        workspace_root=tmp_path,
+        enable_local_state=True,
+        tool_executor=create_default_executor(tmp_path),
+        stdin=StringIO("hi\n/status\n/memory\n/permission\n/session\nquit\n"),
+        stdout=stdout,
+    )
+
+    output = stdout.getvalue()
+    assert code == 0
+    assert len(provider.calls) >= 1
+    assert "MonkeyCode Status" in output
+    assert "10 total" in output
+    assert "note.md" in output
+    assert "execute" in output
+    assert "Session:" in output
+    assert "Path:" in output
+
+
+def test_review_injects_prompt_and_calls_provider() -> None:
+    provider = FakeProvider()
+
+    code = run_chat_loop(config(), provider, stdin=StringIO("/review\nquit\n"), stdout=StringIO())
+
+    assert code == 0
+    assert len(provider.calls) == 1
+    assert provider.calls[0][0].content == prompts.REVIEW_DIRECTIVE
+
+
+def test_clear_starts_new_session_archive(tmp_path) -> None:
+    provider = FakeProvider()
+    stdout = StringIO()
+
+    code = run_chat_loop(
+        config(),
+        provider,
+        workspace_root=tmp_path,
+        enable_local_state=True,
+        stdin=StringIO("hi\n/clear\n/session\nquit\n"),
+        stdout=stdout,
+    )
+
+    assert code == 0
+    assert "已清空当前会话" in stdout.getvalue()
+    sessions = list((tmp_path / ".monkeycode" / "sessions").glob("*.jsonl"))
+    assert len(sessions) == 2
+
+
+def test_resume_restores_selected_session(tmp_path) -> None:
+    archive = SessionArchive.create(tmp_path)
+    archive.append_user_message("old question")
+    archive.append_assistant_message("old answer")
+    provider = FakeProvider()
+
+    code = run_chat_loop(
+        config(),
+        provider,
+        workspace_root=tmp_path,
+        enable_local_state=True,
+        stdin=StringIO("/resume\n1\nnew question\nquit\n"),
+        stdout=StringIO(),
+    )
+
+    assert code == 0
+    assert len(provider.calls) >= 1
+    assert [message.content for message in provider.calls[0][:3]] == [
+        "old question",
+        "old answer",
+        "new question",
+    ]
+
+
+def test_windows_console_completion_accepts_tab(monkeypatch) -> None:
+    provider = FakeProvider()
+    stdout = StringIO()
+    keys = iter(["/", "s", "\t", "q", "u", "i", "t", "\r"])
+    monkeypatch.setitem(sys.modules, "msvcrt", SimpleNamespace(getwch=lambda: next(keys)))
+    monkeypatch.setattr(tui, "_should_use_console_reader", lambda stdin: True)
+
+    code = tui.run_chat_loop(config(), provider, stdin=StringIO(), stdout=stdout)
+
+    output = stdout.getvalue()
+    assert code == 0
+    assert provider.calls == []
+    assert "Session:" in output
+    assert "\n> /session" not in output
+
+
+def test_windows_console_completion_renders_inline_without_new_rows(monkeypatch) -> None:
+    provider = FakeProvider()
+    stdout = StringIO()
+    keys = iter(["/", "p", "l", "a", "n", "\r", "q", "u", "i", "t", "\r"])
+    monkeypatch.setitem(sys.modules, "msvcrt", SimpleNamespace(getwch=lambda: next(keys)))
+    monkeypatch.setattr(tui, "_should_use_console_reader", lambda stdin: True)
+
+    code = tui.run_chat_loop(config(), provider, stdin=StringIO(), stdout=stdout)
+
+    output = stdout.getvalue()
+    assert code == 0
+    assert provider.calls == []
+    assert "\n> /plan" not in output
+    assert "\r\033[2KYou > /pl" in output
+    assert "[mode] plan" in output
+
+
+def test_windows_console_paste_slash_command_does_not_render_per_character(monkeypatch) -> None:
+    provider = FakeProvider()
+    stdout = StringIO()
+    keys = list("/permission\rquit\r")
+
+    class FakeMsvcrt:
+        paste_chars_remaining = len("/permission")
+
+        def getwch(self):
+            char = keys.pop(0)
+            if self.paste_chars_remaining:
+                self.paste_chars_remaining -= 1
+            return char
+
+        def kbhit(self):
+            return self.paste_chars_remaining > 0
+
+    monkeypatch.setitem(sys.modules, "msvcrt", FakeMsvcrt())
+    monkeypatch.setattr(tui, "_should_use_console_reader", lambda stdin: True)
+
+    code = tui.run_chat_loop(config(), provider, stdin=StringIO(), stdout=stdout)
+
+    output = stdout.getvalue()
+    assert code == 0
+    assert provider.calls == []
+    assert output.count("You [Default permissions] >") <= 3
+    assert "\n> /permission" not in output
+    assert "execute" in output

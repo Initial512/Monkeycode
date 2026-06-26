@@ -7,6 +7,7 @@ import re
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -133,6 +134,9 @@ class MemoryStore:
                 parts.append(f"## {scope} memory\n{index}")
         return "\n\n".join(parts)
 
+    def list_files(self) -> tuple[list[str], list[str]]:
+        return (_list_markdown_files(self.project_root), _list_markdown_files(self.user_root))
+
     def rebuild_index(self, scope: str) -> str:
         root = self.root_for(scope)
         notes = []
@@ -258,6 +262,21 @@ def _render_note(note: MemoryNote) -> str:
             "",
         ]
     )
+
+
+def _list_markdown_files(root: Path) -> list[str]:
+    if not root.exists():
+        return []
+    try:
+        files = [
+            path.name
+            for path in root.rglob("*.md")
+            if path.is_file()
+        ]
+    except OSError as exc:
+        logging.warning("failed to list memory files in %s: %s", root, exc)
+        return []
+    return sorted(files)
 
 
 def _limit_index(text: str) -> str:

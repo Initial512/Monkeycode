@@ -61,6 +61,13 @@ def test_register_rejects_duplicate_tool_names() -> None:
         raise AssertionError("duplicate tool was accepted")
 
 
+def test_registry_count() -> None:
+    registry = ToolRegistry()
+    assert registry.count() == 0
+    registry.register(EchoTool())
+    assert registry.count() == 1
+
+
 def test_executor_runs_registered_tool(tmp_path: Path) -> None:
     result = executor(tmp_path).execute(call("echo", '{"text":"hi"}'))
 

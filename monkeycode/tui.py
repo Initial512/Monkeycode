@@ -1,28 +1,28 @@
 from __future__ import annotations
 
+import asyncio
 import random
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO
 
 from monkeycode.agent import AgentRunner
+from monkeycode.command import CompletionMenu, Kind, Registry, parse, register_builtins
 from monkeycode.config import AppConfig
 from monkeycode.context import ContextStatus
 from monkeycode.events import AgentConfig, AgentEvent, AgentMode, CancellationToken
 from monkeycode.errors import MonkeyCodeError
-from monkeycode.instructions import load_project_instructions
 from monkeycode.memory import MemoryStore
 from monkeycode.permissions import HumanDecision, PermissionDecision, PermissionMode, PermissionRequest
+from monkeycode import prompts
 from monkeycode.providers.base import ChatProvider
 from monkeycode.session import ChatSession
 from monkeycode.session_archive import SessionArchive, cleanup_expired_sessions
 from monkeycode.tools.executor import ToolExecutor
 
-EXIT_COMMANDS = {"/exit", "/quit", "exit", "quit"}
-PLAN_COMMANDS = {"/plan"}
-DEFAULT_COMMANDS = {"/default"}
-COMPACT_COMMANDS = {"/compact"}
+PLAIN_EXIT_COMMANDS = {"exit", "quit"}
 SHIFT_TAB_SEQUENCE = "\x1b[Z"
 PERMISSION_TOGGLE_SEQUENCES = {SHIFT_TAB_SEQUENCE, "\t"}
 PERMISSION_MODE_LABELS = {
@@ -36,6 +36,25 @@ ORANGE = "\033[38;5;208m"
 DIM = "\033[2m"
 RESET = "\033[0m"
 ACCENT_CODES = [202, 208, 214, 179, 141, 111, 79, 203]
+
+
+@dataclass
+class LoopState:
+    config: AppConfig
+    provider: ChatProvider
+    tool_executor: ToolExecutor | None
+    root: Path
+    enable_local_state: bool
+    session: ChatSession
+    archive: SessionArchive | None
+    memory_store: MemoryStore | None
+    agent: AgentRunner
+    mode: AgentMode = AgentMode.EXECUTE
+    usage_in: int = 0
+    usage_out: int = 0
+    usage_total: int = 0
+    quit_requested: bool = False
+    pending_prompt: tuple[str, str] | None = None
 
 
 def _visible_len(text: str) -> int:
@@ -140,6 +159,159 @@ class TuiPermissionPrompter:
         return HumanDecision.DENY
 
 
+class LoopCommandUI:
+    def __init__(self, state: LoopState, stdin: TextIO, stdout: TextIO) -> None:
+        self.state = state
+        self.stdin = stdin
+        self.stdout = stdout
+
+    def println(self, msg: str) -> None:
+        _write_text(self.stdout, f"{msg}\n")
+        self.stdout.flush()
+
+    def error(self, msg: str) -> None:
+        _write_text(self.stdout, f"Error: {msg}\n")
+        self.stdout.flush()
+
+    def mode(self) -> AgentMode:
+        return self.state.mode
+
+    def set_mode(self, mode: AgentMode) -> None:
+        self.state.mode = mode
+        _consume_event(AgentEvent(type="mode_changed", mode=mode), self.stdout)
+
+    def inject_and_send(self, label: str, preset: str) -> None:
+        self.state.pending_prompt = (label, preset)
+
+    def usage_in(self) -> int:
+        return self.state.usage_in
+
+    def usage_out(self) -> int:
+        return self.state.usage_out
+
+    def usage_total(self) -> int:
+        return self.state.usage_total
+
+    def model_name(self) -> str:
+        return self.state.config.model
+
+    def cwd(self) -> str:
+        return str(self.state.root)
+
+    def tool_count(self) -> int:
+        if self.state.tool_executor is None:
+            return 0
+        return self.state.tool_executor.registry.count()
+
+    def memory_files(self) -> list[str]:
+        if self.state.memory_store is None:
+            return []
+        project_files, user_files = self.state.memory_store.list_files()
+        return [*project_files, *user_files]
+
+    def session_path(self) -> str:
+        return str(self.state.archive.path) if self.state.archive is not None else ""
+
+    def session_id(self) -> str:
+        return self.state.archive.session_id if self.state.archive is not None else ""
+
+    def quit(self) -> None:
+        if self.state.archive is not None:
+            self.state.archive.end()
+        self.state.quit_requested = True
+
+    def force_compact(self) -> None:
+        status = self.state.agent.compact_now(self.state.session)
+        _write_context_status(status, self.stdout, manual=True)
+
+    def open_resume_menu(self) -> None:
+        current_session_id = self.session_id()
+        summaries = [
+            summary
+            for summary in SessionArchive.list_summaries(self.state.root)
+            if summary.session_id != current_session_id
+        ]
+        if not summaries:
+            self.println("没有可恢复的会话")
+            return
+        for index, summary in enumerate(summaries, start=1):
+            title = summary.title or summary.session_id
+            _write_text(
+                self.stdout,
+                f"{index}. {summary.session_id} messages={summary.message_count} {title}\n",
+            )
+        _write_text(self.stdout, "选择 session 编号 > ")
+        self.stdout.flush()
+        choice = self.stdin.readline().strip()
+        if not choice.isdigit():
+            self.error("无效的 session 编号")
+            return
+        selected_index = int(choice) - 1
+        if selected_index < 0 or selected_index >= len(summaries):
+            self.error("无效的 session 编号")
+            return
+        self._restore_session(summaries[selected_index].session_id)
+
+    def clear_and_new_session(self) -> None:
+        if self.state.archive is not None:
+            self.state.archive.end()
+        self.state.session = ChatSession()
+        self.state.archive = (
+            SessionArchive.create(self.state.root)
+            if self.state.enable_local_state
+            else None
+        )
+        self.state.agent = _build_agent(self.state)
+        self.state.usage_in = 0
+        self.state.usage_out = 0
+        self.state.usage_total = 0
+
+    def cancel(self) -> None:
+        _consume_event(AgentEvent(type="cancelled", stop_reason="cancelled"), self.stdout)
+
+    def idle(self) -> bool:
+        return True
+
+    def _restore_session(self, session_id: str) -> None:
+        if self.state.archive is not None and self.state.archive.session_id != session_id:
+            self.state.archive.end()
+        archive = SessionArchive.open(self.state.root, session_id)
+        restore = archive.restore()
+        self.state.session = ChatSession()
+        if restore.messages:
+            self.state.session.replace_messages(restore.messages)
+        self.state.archive = archive
+        self.state.agent = _build_agent(self.state)
+        if restore.messages:
+            status = self.state.agent.compact_now(self.state.session)
+            if status.changed or status.error_message:
+                _write_context_status(status, self.stdout, manual=False)
+        parts = [f"session={archive.session_id}"]
+        if restore.diagnostics:
+            parts.append(f"restore_diagnostics={len(restore.diagnostics)}")
+        if restore.skipped_bad_lines:
+            parts.append(f"skipped_bad_lines={restore.skipped_bad_lines}")
+        if restore.truncated_incomplete_tail:
+            parts.append("truncated_incomplete_tail")
+        self.println(f"[session] {' '.join(parts)}")
+
+
+def _build_agent(state: LoopState) -> AgentRunner:
+    return AgentRunner(
+        state.provider,
+        tool_executor=state.tool_executor,
+        config=AgentConfig(
+            default_tool_timeout_seconds=(
+                state.tool_executor.context.default_timeout_seconds if state.tool_executor else 10.0
+            ),
+            max_output_chars=(state.tool_executor.context.max_output_chars if state.tool_executor else 12000),
+        ),
+        context_config=state.config.context,
+        session_archive=state.archive,
+        memory_store=state.memory_store,
+    )
+
+
 def run_chat_loop(
     config: AppConfig,
     provider: ChatProvider,
@@ -152,71 +324,48 @@ def run_chat_loop(
     enable_local_state: bool = False,
 ) -> int:
     root = (workspace_root or Path.cwd()).resolve()
+    command_registry = Registry()
+    register_builtins(command_registry)
     session = ChatSession()
     archive: SessionArchive | None = None
     memory_store: MemoryStore | None = None
-    startup_status: list[str] = []
     if enable_local_state:
-        cleanup_count = cleanup_expired_sessions(root)
+        cleanup_expired_sessions(root)
         memory_store = MemoryStore(root)
-        instruction_bundle = load_project_instructions(root)
-        startup_status.append(f"instructions={len(instruction_bundle.sources)}")
-        if instruction_bundle.diagnostics:
-            startup_status.append(f"instruction_diagnostics={len(instruction_bundle.diagnostics)}")
-        if cleanup_count:
-            startup_status.append(f"cleaned_sessions={cleanup_count}")
         if resume_session_id:
             archive = SessionArchive.open(root, resume_session_id)
             restore = archive.restore()
             if restore.messages:
                 session.replace_messages(restore.messages)
-            if restore.diagnostics:
-                startup_status.append(f"restore_diagnostics={len(restore.diagnostics)}")
-            if restore.skipped_bad_lines:
-                startup_status.append(f"skipped_bad_lines={restore.skipped_bad_lines}")
-            if restore.truncated_incomplete_tail:
-                startup_status.append("truncated_incomplete_tail")
         else:
             archive = SessionArchive.create(root)
-        startup_status.append(f"session={archive.session_id}")
-        project_index = memory_store.load_index("project")
-        user_index = memory_store.load_index("user")
-        if project_index.strip() or user_index.strip():
-            startup_status.append(
-                f"memory_index={'project' if project_index.strip() else ''}{'+' if project_index.strip() and user_index.strip() else ''}{'user' if user_index.strip() else ''}"
-            )
-    mode = AgentMode.EXECUTE
     if tool_executor is not None:
         tool_executor.permission_manager.set_prompter(TuiPermissionPrompter(stdin, stdout))
-    agent = AgentRunner(
-        provider,
+    state = LoopState(
+        config=config,
+        provider=provider,
         tool_executor=tool_executor,
-        config=AgentConfig(
-            default_tool_timeout_seconds=(
-                tool_executor.context.default_timeout_seconds if tool_executor else 10.0
-            ),
-            max_output_chars=(tool_executor.context.max_output_chars if tool_executor else 12000),
-        ),
-        context_config=config.context,
-        session_archive=archive,
+        root=root,
+        enable_local_state=enable_local_state,
+        session=session,
+        archive=archive,
         memory_store=memory_store,
+        agent=None,  # type: ignore[arg-type]
     )
+    state.agent = _build_agent(state)
+    command_ui = LoopCommandUI(state, stdin, stdout)
     if enable_local_state and resume_session_id and session.messages:
-        status = agent.compact_now(session)
-        if status.changed or status.error_message:
-            startup_status.append("restored_context_checked")
+        state.agent.compact_now(state.session)
     _write_text(stdout, render_startup_banner(config))
-    if startup_status:
-        _write_text(stdout, f"[session] {' '.join(startup_status)}\n")
     stdout.flush()
 
     while True:
-        _write_text(stdout, _prompt_for_mode(mode, tool_executor))
+        _write_text(stdout, _prompt_for_mode(state.mode, tool_executor))
         stdout.flush()
-        user_input = _read_user_input(stdin, stdout, mode, tool_executor)
+        user_input = _read_user_input(stdin, stdout, state.mode, tool_executor, command_registry)
         if user_input == "":
-            if archive is not None:
-                archive.end()
+            if state.archive is not None:
+                state.archive.end()
             _write_text(stdout, "\n")
             stdout.flush()
             return 0
@@ -232,76 +381,106 @@ def run_chat_loop(
         if not content:
             continue
         command = content.lower()
-        if command in EXIT_COMMANDS:
-            if archive is not None:
-                archive.end()
+        if command in PLAIN_EXIT_COMMANDS:
+            if state.archive is not None:
+                state.archive.end()
             return 0
-        if command in PLAN_COMMANDS:
-            mode = AgentMode.PLAN
-            _consume_event(AgentEvent(type="mode_changed", mode=mode), stdout)
-            _write_text(stdout, "\n")
-            stdout.flush()
-            continue
-        if command in DEFAULT_COMMANDS:
-            mode = AgentMode.EXECUTE
-            _consume_event(AgentEvent(type="mode_changed", mode=mode), stdout)
-            _write_text(stdout, "\n")
-            stdout.flush()
-            continue
-        if command in COMPACT_COMMANDS:
-            status = agent.compact_now(session)
-            _write_context_status(status, stdout, manual=True)
-            _write_text(stdout, "\n")
-            stdout.flush()
-            continue
-        if command == "/cancel":
-            _consume_event(AgentEvent(type="cancelled", stop_reason="cancelled"), stdout)
+
+        if _dispatch_slash(command, command_registry, command_ui):
+            if state.quit_requested:
+                return 0
+            if state.pending_prompt is not None:
+                _, prompt_text = state.pending_prompt
+                state.pending_prompt = None
+                _run_turn_and_maybe_confirm_plan(state, prompt_text, stdout, stdin)
             _write_text(stdout, "\n")
             stdout.flush()
             continue
 
-        stop_reason = None
-        try:
-            for event in agent.run_turn(
-                content,
-                session,
-                mode=mode,
-                cancel_token=CancellationToken(),
-            ):
-                if event.type == "done":
-                    stop_reason = event.stop_reason
-                _consume_event(event, stdout)
-        except MonkeyCodeError as exc:
-            _write_text(stdout, f"\nError: {exc}\n")
-            stdout.flush()
-            continue
-
+        _run_turn_and_maybe_confirm_plan(state, content, stdout, stdin)
         _write_text(stdout, "\n")
         stdout.flush()
 
-        if mode == AgentMode.PLAN and stop_reason == "model_done":
-            if _confirm_plan(stdout, stdin):
-                mode = AgentMode.EXECUTE
-                _consume_event(AgentEvent(type="mode_changed", mode=mode), stdout)
-                _write_text(stdout, "\n")
-                stdout.flush()
-                try:
-                    for event in agent.run_turn(
-                        "用户已确认计划，请按刚才的计划执行。",
-                        session,
-                        mode=mode,
-                        cancel_token=CancellationToken(),
-                    ):
-                        _consume_event(event, stdout)
-                except MonkeyCodeError as exc:
-                    _write_text(stdout, f"\nError: {exc}\n")
-                    stdout.flush()
-                    continue
-                _write_text(stdout, "\n")
-                stdout.flush()
-            else:
-                _write_text(stdout, "[plan] 未确认，保持计划模式\n")
-                stdout.flush()
+
+def _dispatch_slash(text: str, registry: Registry, ui: LoopCommandUI) -> bool:
+    name, is_slash = parse(text)
+    if not is_slash:
+        return False
+    command = registry.lookup(name)
+    if command is None:
+        ui.error("未知命令: 输入 /help 查看可用命令")
+        return True
+    if command.kind in {Kind.UI, Kind.PROMPT} and not ui.idle():
+        ui.error("请等待当前任务完成")
+        return True
+    try:
+        asyncio.run(command.handler(ui))
+    except Exception as exc:
+        ui.error(str(exc))
+    return True
+
+
+def _run_turn_and_maybe_confirm_plan(
+    state: LoopState,
+    content: str,
+    stdout: TextIO,
+    stdin: TextIO,
+) -> None:
+    stop_reason = _run_agent_turn(state, content, stdout)
+    if state.mode == AgentMode.PLAN and stop_reason == "model_done":
+        if _confirm_plan(stdout, stdin):
+            state.mode = AgentMode.EXECUTE
+            _consume_event(AgentEvent(type="mode_changed", mode=state.mode), stdout)
+            _write_text(stdout, "\n")
+            stdout.flush()
+            _run_agent_turn(state, prompts.EXECUTE_DIRECTIVE, stdout)
+        else:
+            _write_text(stdout, "[plan] 未确认，保持计划模式\n")
+            stdout.flush()
+
+
+def _run_agent_turn(state: LoopState, content: str, stdout: TextIO) -> str | None:
+    stop_reason = None
+    try:
+        for event in state.agent.run_turn(
+            content,
+            state.session,
+            mode=state.mode,
+            cancel_token=CancellationToken(),
+        ):
+            if event.type == "usage":
+                _record_usage(state, event.usage)
+            if event.type == "done":
+                stop_reason = event.stop_reason
+            _consume_event(event, stdout)
+    except MonkeyCodeError as exc:
+        _write_text(stdout, f"\nError: {exc}\n")
+        stdout.flush()
+    return stop_reason
+
+
+def _record_usage(state: LoopState, usage: dict | None) -> None:
+    if not isinstance(usage, dict):
+        return
+    input_tokens = _first_int(usage, ("prompt_tokens", "input_tokens"))
+    output_tokens = _first_int(usage, ("completion_tokens", "output_tokens"))
+    total_tokens = _first_int(usage, ("total_tokens",))
+    if input_tokens is not None:
+        state.usage_in += input_tokens
+    if output_tokens is not None:
+        state.usage_out += output_tokens
+    if total_tokens is not None:
+        state.usage_total += total_tokens
+    elif input_tokens is not None or output_tokens is not None:
+        state.usage_total += (input_tokens or 0) + (output_tokens or 0)
+
+
+def _first_int(data: dict, keys: tuple[str, ...]) -> int | None:
+    for key in keys:
+        value = data.get(key)
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+    return None
 
 
 def _consume_event(event: AgentEvent, stdout: TextIO) -> None:
@@ -354,9 +533,10 @@ def _read_user_input(
     stdout: TextIO,
     mode: AgentMode,
     tool_executor: ToolExecutor | None,
+    command_registry: Registry,
 ) -> str:
     if _should_use_console_reader(stdin):
-        return _read_console_line(stdout, mode, tool_executor)
+        return _read_console_line(stdout, mode, tool_executor, command_registry)
     return stdin.readline()
 
 
@@ -368,30 +548,57 @@ def _read_console_line(
     stdout: TextIO,
     mode: AgentMode,
     tool_executor: ToolExecutor | None,
+    command_registry: Registry,
 ) -> str:
     import msvcrt
 
     buffer: list[str] = []
+    completion = CompletionMenu()
+    pasted_burst = False
     while True:
         char = msvcrt.getwch()
         if char in {"\x00", "\xe0"}:
             key = msvcrt.getwch()
+            if completion.active and key in {"H", "P"}:
+                if key == "H":
+                    completion.move_up()
+                else:
+                    completion.move_down()
+                _render_console_completion(stdout, mode, tool_executor, buffer, completion)
+                continue
             if key == "\x0f":
-                _handle_permission_toggle(stdout, mode, tool_executor, buffer)
+                _handle_permission_toggle(stdout, mode, tool_executor, buffer, inline=True)
             continue
         if char == "\t":
-            _handle_permission_toggle(stdout, mode, tool_executor, buffer)
+            if completion.active:
+                selected = completion.selected()
+                if selected is not None:
+                    return f"/{selected.name}\n"
+                completion.hide()
+                _render_console_completion(stdout, mode, tool_executor, buffer, completion)
+                continue
+            _handle_permission_toggle(stdout, mode, tool_executor, buffer, inline=True)
             continue
         if char == "\x1b":
             sequence = _read_console_escape_sequence(msvcrt, char)
             if sequence == SHIFT_TAB_SEQUENCE:
-                _handle_permission_toggle(stdout, mode, tool_executor, buffer)
+                _handle_permission_toggle(stdout, mode, tool_executor, buffer, inline=True)
+                continue
+            if completion.active:
+                completion.hide()
+                _render_console_completion(stdout, mode, tool_executor, buffer, completion)
                 continue
             buffer.append(sequence)
             _write_text(stdout, sequence)
             stdout.flush()
             continue
         if char in {"\r", "\n"}:
+            if completion.active:
+                selected = completion.selected()
+                if selected is not None:
+                    _write_text(stdout, "\n")
+                    stdout.flush()
+                    return f"/{selected.name}\n"
             _write_text(stdout, "\n")
             stdout.flush()
             return "".join(buffer) + "\n"
@@ -399,7 +606,16 @@ def _read_console_line(
             if buffer:
                 buffer.pop()
                 _write_text(stdout, "\b \b")
-                stdout.flush()
+                _sync_console_completion(buffer, command_registry, completion)
+                pending_input = _console_has_pending_input(msvcrt)
+                if pending_input:
+                    pasted_burst = True
+                if completion.active and not pending_input and not pasted_burst:
+                    _render_console_completion(stdout, mode, tool_executor, buffer, completion)
+                else:
+                    if not pending_input:
+                        pasted_burst = False
+                    stdout.flush()
             continue
         if char == "\x03":
             raise KeyboardInterrupt
@@ -407,7 +623,64 @@ def _read_console_line(
             return ""
         buffer.append(char)
         _write_text(stdout, char)
-        stdout.flush()
+        _sync_console_completion(buffer, command_registry, completion)
+        pending_input = _console_has_pending_input(msvcrt)
+        if pending_input:
+            pasted_burst = True
+        if completion.active and not pending_input and not pasted_burst:
+            _render_console_completion(stdout, mode, tool_executor, buffer, completion)
+        else:
+            if not pending_input:
+                pasted_burst = False
+            stdout.flush()
+
+
+def _sync_console_completion(buffer: list[str], registry: Registry, completion: CompletionMenu) -> None:
+    text = "".join(buffer)
+    if text.startswith("/"):
+        completion.update(text, registry)
+    else:
+        completion.hide()
+
+
+def _render_console_completion(
+    stdout: TextIO,
+    mode: AgentMode,
+    tool_executor: ToolExecutor | None,
+    buffer: list[str],
+    completion: CompletionMenu,
+) -> None:
+    buffer_text = "".join(buffer)
+    hint = _inline_completion_hint(buffer_text, completion)
+    _write_text(stdout, "\r\033[2K")
+    _write_text(stdout, _prompt_for_mode(mode, tool_executor))
+    _write_text(stdout, buffer_text)
+    if hint:
+        _write_text(stdout, f"{DIM}{hint}{RESET}")
+        _write_text(stdout, "\b" * len(hint))
+    stdout.flush()
+
+
+def _inline_completion_hint(buffer_text: str, completion: CompletionMenu) -> str:
+    if not completion.active:
+        return ""
+    selected = completion.selected()
+    if selected is None or not buffer_text.startswith("/"):
+        return ""
+    typed_name = buffer_text[1:].lower()
+    if not selected.name.startswith(typed_name):
+        return ""
+    return selected.name[len(typed_name) :]
+
+
+def _console_has_pending_input(msvcrt_module) -> bool:
+    kbhit = getattr(msvcrt_module, "kbhit", None)
+    if kbhit is None:
+        return False
+    try:
+        return bool(kbhit())
+    except Exception:
+        return False
 
 
 def _read_console_escape_sequence(msvcrt_module, first: str) -> str:
@@ -429,7 +702,18 @@ def _handle_permission_toggle(
     mode: AgentMode,
     tool_executor: ToolExecutor | None,
     buffer: list[str] | None = None,
+    *,
+    inline: bool = False,
 ) -> None:
+    if inline:
+        if tool_executor is not None:
+            _cycle_permission_mode(tool_executor)
+        _write_text(stdout, "\r\033[2K")
+        _write_text(stdout, _prompt_for_mode(mode, tool_executor))
+        if buffer:
+            _write_text(stdout, "".join(buffer))
+        stdout.flush()
+        return
     _write_text(stdout, "\n")
     _write_permission_toggle(stdout, tool_executor)
     _write_text(stdout, _prompt_for_mode(mode, tool_executor))

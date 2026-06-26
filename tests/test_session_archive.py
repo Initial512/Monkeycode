@@ -29,6 +29,17 @@ def test_appends_events_and_scans_summary(tmp_path: Path) -> None:
     assert summary.updated_at is not None
 
 
+def test_lists_summaries_newest_first(tmp_path: Path) -> None:
+    older = SessionArchive.create(tmp_path, now=datetime(2026, 1, 1, tzinfo=timezone.utc))
+    older.append_user_message("older", timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc))
+    newer = SessionArchive.create(tmp_path, now=datetime(2026, 1, 2, tzinfo=timezone.utc))
+    newer.append_user_message("newer", timestamp=datetime(2026, 1, 2, tzinfo=timezone.utc))
+
+    summaries = SessionArchive.list_summaries(tmp_path)
+
+    assert [summary.session_id for summary in summaries] == [newer.session_id, older.session_id]
+
+
 def test_restore_skips_bad_lines(tmp_path: Path) -> None:
     archive = SessionArchive.create(tmp_path)
     archive.append_user_message("hello")

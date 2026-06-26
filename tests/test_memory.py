@@ -114,3 +114,19 @@ def test_provider_ignore_adds_nothing(tmp_path: Path) -> None:
 
     assert notes == []
     assert store.load_index("project") == ""
+
+
+def test_list_files_returns_sorted_markdown_files(tmp_path: Path) -> None:
+    store = MemoryStore(tmp_path / "workspace", tmp_path / "home")
+    (store.project_root / "project_knowledge").mkdir(parents=True)
+    (store.user_root / "preference").mkdir(parents=True)
+    (store.project_root / "project_knowledge" / "b.md").write_text("b", encoding="utf-8")
+    (store.project_root / "project_knowledge" / "a.md").write_text("a", encoding="utf-8")
+    (store.project_root / "project_knowledge" / "note.txt").write_text("x", encoding="utf-8")
+    (store.project_root / "index.md").write_text("index", encoding="utf-8")
+    (store.user_root / "preference" / "u.md").write_text("u", encoding="utf-8")
+
+    project_files, user_files = store.list_files()
+
+    assert project_files == ["a.md", "b.md", "index.md"]
+    assert user_files == ["u.md"]

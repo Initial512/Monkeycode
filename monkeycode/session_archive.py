@@ -147,6 +147,21 @@ class SessionArchive:
             last_activity_timestamp=_last_activity(events),
         )
 
+    @staticmethod
+    def list_summaries(workspace_root: Path) -> list[SessionSummary]:
+        sessions_dir = workspace_root.resolve() / ".monkeycode" / "sessions"
+        if not sessions_dir.exists():
+            return []
+        summaries: list[SessionSummary] = []
+        for path in sorted(sessions_dir.glob("*.jsonl")):
+            summary = SessionArchive(workspace_root.resolve(), path.stem, path).summarize()
+            summaries.append(summary)
+        return sorted(
+            summaries,
+            key=lambda summary: summary.last_activity_timestamp or 0,
+            reverse=True,
+        )
+
 
 def generate_session_id(*, now: datetime | None = None) -> str:
     current = now or datetime.now(timezone.utc)
