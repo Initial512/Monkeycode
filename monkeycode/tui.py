@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import random
+import shutil
 import sys
 import time
 import unicodedata
@@ -50,6 +51,8 @@ STATUS_GRAY = "\033[90m"
 STATUS_INDENT = "  "
 CLEAR_TERMINAL_VIEW = "\033[2J\033[3J\033[H"
 ACCENT_CODES = [202, 208, 214, 179, 141, 111, 79, 203]
+FIXED_FOOTER_ROWS = 2
+INPUT_PLACEHOLDER = "Send a message..."
 
 
 @dataclass
@@ -570,17 +573,37 @@ def run_chat_loop(
         _dispatch_loop_hook(state, "session.started")
     _write_text(stdout, render_startup_banner(config))
     stdout.flush()
+    fixed_footer = _should_use_fixed_footer(stdin, stdout)
 
     while True:
         _consume_task_notifications(state, stdout)
-        _write_text(stdout, _prompt_for_mode(state.mode, tool_executor))
-        stdout.flush()
-        user_input = _read_user_input(stdin, stdout, state.mode, tool_executor, command_registry)
+        if fixed_footer:
+            _render_console_footer(
+                stdout,
+                state.mode,
+                tool_executor,
+                config.model,
+            )
+        else:
+            _write_text(stdout, _prompt_for_mode(state.mode, tool_executor))
+            stdout.flush()
+        user_input = _read_user_input(
+            stdin,
+            stdout,
+            state.mode,
+            tool_executor,
+            command_registry,
+            model_name=config.model,
+            fixed_footer=fixed_footer,
+        )
         if user_input == "":
             if state.archive is not None:
                 state.archive.end()
             _dispatch_loop_hook(state, "session.ended")
-            _write_text(stdout, "\n")
+            if fixed_footer:
+                _teardown_console_footer(stdout)
+            else:
+                _write_text(stdout, "\n")
             stdout.flush()
             return 0
 
@@ -599,10 +622,14 @@ def run_chat_loop(
             if state.archive is not None:
                 state.archive.end()
             _dispatch_loop_hook(state, "session.ended")
+            if fixed_footer:
+                _teardown_console_footer(stdout)
             return 0
 
         if _dispatch_slash(command, command_registry, command_ui):
             if state.quit_requested:
+                if fixed_footer:
+                    _teardown_console_footer(stdout)
                 return 0
             if state.pending_prompt is not None:
                 _, prompt_text = state.pending_prompt
@@ -836,9 +863,19 @@ def _read_user_input(
     mode: AgentMode,
     tool_executor: ToolExecutor | None,
     command_registry: Registry,
+    *,
+    model_name: str = "",
+    fixed_footer: bool = False,
 ) -> str:
     if _should_use_console_reader(stdin):
-        return _read_console_line(stdout, mode, tool_executor, command_registry)
+        return _read_console_line(
+            stdout,
+            mode,
+            tool_executor,
+            command_registry,
+            model_name=model_name,
+            fixed_footer=fixed_footer,
+        )
     return stdin.readline()
 
 
@@ -846,11 +883,22 @@ def _should_use_console_reader(stdin: TextIO) -> bool:
     return sys.platform == "win32" and stdin is sys.stdin and stdin.isatty()
 
 
+def _should_use_fixed_footer(stdin: TextIO, stdout: TextIO) -> bool:
+    return (
+        _should_use_console_reader(stdin)
+        and hasattr(stdout, "isatty")
+        and stdout.isatty()
+    )
+
+
 def _read_console_line(
     stdout: TextIO,
     mode: AgentMode,
     tool_executor: ToolExecutor | None,
     command_registry: Registry,
+    *,
+    model_name: str = "",
+    fixed_footer: bool = False,
 ) -> str:
     import msvcrt
 
@@ -866,76 +914,162 @@ def _read_console_line(
                     completion.move_up()
                 else:
                     completion.move_down()
-                _render_console_completion(stdout, mode, tool_executor, buffer, completion)
+                _render_console_completion(
+                    stdout,
+                    mode,
+                    tool_executor,
+                    buffer,
+                    completion,
+                    model_name=model_name,
+                    fixed_footer=fixed_footer,
+                )
                 continue
             if key == "\x0f":
-                _handle_permission_toggle(stdout, mode, tool_executor, buffer, inline=True)
+                _handle_permission_toggle(
+                    stdout,
+                    mode,
+                    tool_executor,
+                    buffer,
+                    inline=True,
+                    model_name=model_name,
+                    fixed_footer=fixed_footer,
+                )
             continue
         if char == "\t":
             if completion.active:
                 selected = completion.selected()
                 if selected is not None:
+                    if fixed_footer:
+                        _commit_console_footer_input(stdout, f"/{selected.name}")
                     return f"/{selected.name}\n"
                 completion.hide()
-                _render_console_completion(stdout, mode, tool_executor, buffer, completion)
+                _render_console_completion(
+                    stdout,
+                    mode,
+                    tool_executor,
+                    buffer,
+                    completion,
+                    model_name=model_name,
+                    fixed_footer=fixed_footer,
+                )
                 continue
-            _handle_permission_toggle(stdout, mode, tool_executor, buffer, inline=True)
+            _handle_permission_toggle(
+                stdout,
+                mode,
+                tool_executor,
+                buffer,
+                inline=True,
+                model_name=model_name,
+                fixed_footer=fixed_footer,
+            )
             continue
         if char == "\x1b":
             sequence = _read_console_escape_sequence(msvcrt, char)
             if sequence == SHIFT_TAB_SEQUENCE:
-                _handle_permission_toggle(stdout, mode, tool_executor, buffer, inline=True)
+                _handle_permission_toggle(
+                    stdout,
+                    mode,
+                    tool_executor,
+                    buffer,
+                    inline=True,
+                    model_name=model_name,
+                    fixed_footer=fixed_footer,
+                )
                 continue
             if completion.active:
                 completion.hide()
-                _render_console_completion(stdout, mode, tool_executor, buffer, completion)
+                _render_console_completion(
+                    stdout,
+                    mode,
+                    tool_executor,
+                    buffer,
+                    completion,
+                    model_name=model_name,
+                    fixed_footer=fixed_footer,
+                )
                 continue
             buffer.append(sequence)
-            _write_text(stdout, sequence)
-            stdout.flush()
+            if fixed_footer:
+                _render_console_footer(stdout, mode, tool_executor, model_name, buffer)
+            else:
+                _write_text(stdout, sequence)
+                stdout.flush()
             continue
         if char in {"\r", "\n"}:
             if completion.active:
                 selected = completion.selected()
                 if selected is not None:
-                    _write_text(stdout, "\n")
-                    stdout.flush()
+                    if fixed_footer:
+                        _commit_console_footer_input(stdout, f"/{selected.name}")
+                    else:
+                        _write_text(stdout, "\n")
+                        stdout.flush()
                     return f"/{selected.name}\n"
-            _write_text(stdout, "\n")
-            stdout.flush()
-            return "".join(buffer) + "\n"
+            text = "".join(buffer)
+            if fixed_footer:
+                _commit_console_footer_input(stdout, text)
+            else:
+                _write_text(stdout, "\n")
+                stdout.flush()
+            return text + "\n"
         if char in {"\b", "\x7f"}:
             if buffer:
                 removed = buffer.pop()
-                _erase_console_input_char(stdout, removed)
+                if not fixed_footer:
+                    _erase_console_input_char(stdout, removed)
                 completion_was_active = completion.active
                 _sync_console_completion(buffer, command_registry, completion)
                 pending_input = _console_has_pending_input(msvcrt)
                 if pending_input:
                     pasted_burst = True
                 if (completion.active or completion_was_active) and not pending_input and not pasted_burst:
-                    _render_console_completion(stdout, mode, tool_executor, buffer, completion)
+                    _render_console_completion(
+                        stdout,
+                        mode,
+                        tool_executor,
+                        buffer,
+                        completion,
+                        model_name=model_name,
+                        fixed_footer=fixed_footer,
+                    )
                 else:
                     if not pending_input:
                         pasted_burst = False
-                    stdout.flush()
+                    if fixed_footer:
+                        _render_console_footer(stdout, mode, tool_executor, model_name, buffer)
+                    else:
+                        stdout.flush()
             continue
         if char == "\x03":
             raise KeyboardInterrupt
         if char == "\x1a":
+            if fixed_footer:
+                _teardown_console_footer(stdout)
             return ""
         buffer.append(char)
-        _write_text(stdout, char)
+        if not fixed_footer:
+            _write_text(stdout, char)
         _sync_console_completion(buffer, command_registry, completion)
         pending_input = _console_has_pending_input(msvcrt)
         if pending_input:
             pasted_burst = True
         if completion.active and not pending_input and not pasted_burst:
-            _render_console_completion(stdout, mode, tool_executor, buffer, completion)
+            _render_console_completion(
+                stdout,
+                mode,
+                tool_executor,
+                buffer,
+                completion,
+                model_name=model_name,
+                fixed_footer=fixed_footer,
+            )
         else:
             if not pending_input:
                 pasted_burst = False
-            stdout.flush()
+            if fixed_footer and not pending_input:
+                _render_console_footer(stdout, mode, tool_executor, model_name, buffer)
+            else:
+                stdout.flush()
 
 
 def _erase_console_input_char(stdout: TextIO, char: str) -> None:
@@ -957,9 +1091,22 @@ def _render_console_completion(
     tool_executor: ToolExecutor | None,
     buffer: list[str],
     completion: CompletionMenu,
+    *,
+    model_name: str = "",
+    fixed_footer: bool = False,
 ) -> None:
     buffer_text = "".join(buffer)
     hint = _inline_completion_hint(buffer_text, completion)
+    if fixed_footer:
+        _render_console_footer(
+            stdout,
+            mode,
+            tool_executor,
+            model_name,
+            buffer,
+            hint=hint,
+        )
+        return
     _write_text(stdout, "\r\033[2K")
     _write_text(stdout, _prompt_for_mode(mode, tool_executor))
     _write_text(stdout, buffer_text)
@@ -1012,10 +1159,21 @@ def _handle_permission_toggle(
     buffer: list[str] | None = None,
     *,
     inline: bool = False,
+    model_name: str = "",
+    fixed_footer: bool = False,
 ) -> None:
     if inline:
         if tool_executor is not None:
             _cycle_permission_mode(tool_executor)
+        if fixed_footer:
+            _render_console_footer(
+                stdout,
+                mode,
+                tool_executor,
+                model_name,
+                buffer or [],
+            )
+            return
         _write_text(stdout, "\r\033[2K")
         _write_text(stdout, _prompt_for_mode(mode, tool_executor))
         if buffer:
@@ -1060,6 +1218,73 @@ def _write_context_status(status: ContextStatus, stdout: TextIO, *, manual: bool
     if not message:
         return
     _write_status_line(stdout, f"[context] {message}", before=True)
+    stdout.flush()
+
+
+def _render_console_footer(
+    stdout: TextIO,
+    mode: AgentMode,
+    tool_executor: ToolExecutor | None,
+    model_name: str,
+    buffer: list[str] | None = None,
+    *,
+    hint: str = "",
+) -> None:
+    columns, lines = shutil.get_terminal_size(fallback=(80, 24))
+    if lines <= FIXED_FOOTER_ROWS + 2:
+        return
+    content_bottom = lines - FIXED_FOOTER_ROWS
+    input_row = lines - 1
+    status_row = lines
+    buffer_text = "".join(buffer or [])
+    prefix = f"{BLUE}›{RESET} "
+    available = max(1, columns - _visible_len(prefix))
+    visible_buffer = buffer_text[-available:]
+    input_content = visible_buffer
+    if not buffer_text:
+        input_content = f"{DIM}{INPUT_PLACEHOLDER[:available]}{RESET}"
+    elif hint:
+        remaining = max(0, available - _visible_len(visible_buffer))
+        input_content += f"{DIM}{hint[:remaining]}{RESET}"
+
+    permission = (
+        _permission_mode_label(tool_executor.permission_manager.mode)
+        if tool_executor is not None
+        else "Tools disabled"
+    )
+    mode_prefix = "PLAN · " if mode == AgentMode.PLAN else ""
+    left_plain = f"{mode_prefix}{permission}"
+    left = f"{left_plain} {DIM}(shift+tab to cycle){RESET}"
+    right = model_name
+    if _visible_len(left) + _visible_len(right) + 1 > columns:
+        left = left_plain
+    right_width = max(0, columns - _visible_len(left) - 1)
+    if _visible_len(right) > right_width:
+        right = right[-right_width:] if right_width else ""
+    gap = max(1, columns - _visible_len(left) - _visible_len(right))
+    status = f"{left}{' ' * gap}{right}"
+
+    _write_text(stdout, f"\033[1;{content_bottom}r")
+    _write_text(stdout, f"\033[{input_row};1H\033[2K{prefix}{input_content}")
+    _write_text(stdout, f"\033[{status_row};1H\033[2K{DIM}{status}{RESET}")
+    cursor_column = min(columns, _visible_len(prefix) + _visible_len(visible_buffer) + 1)
+    _write_text(stdout, f"\033[{input_row};{cursor_column}H")
+    stdout.flush()
+
+
+def _commit_console_footer_input(stdout: TextIO, text: str) -> None:
+    _, lines = shutil.get_terminal_size(fallback=(80, 24))
+    content_bottom = max(1, lines - FIXED_FOOTER_ROWS)
+    input_row = max(1, lines - 1)
+    _write_text(stdout, f"\033[{input_row};1H\033[2K")
+    _write_text(stdout, f"\033[{content_bottom};1H\033[2KYou > {text}\n")
+    stdout.flush()
+
+
+def _teardown_console_footer(stdout: TextIO) -> None:
+    _, lines = shutil.get_terminal_size(fallback=(80, 24))
+    _write_text(stdout, "\033[r")
+    _write_text(stdout, f"\033[{lines};1H\033[2K\n")
     stdout.flush()
 
 

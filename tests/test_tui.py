@@ -686,3 +686,85 @@ def test_windows_console_paste_slash_command_does_not_render_per_character(monke
     assert output.count("You [Default permissions] >") <= 3
     assert "\n> /permission" not in output
     assert "execute" in output
+
+
+def test_fixed_console_footer_renders_input_and_status_rows(monkeypatch, tmp_path) -> None:
+    executor = create_default_executor(tmp_path)
+    stdout = StringIO()
+    monkeypatch.setattr(tui.shutil, "get_terminal_size", lambda fallback: (80, 24))
+
+    tui._render_console_footer(
+        stdout,
+        tui.AgentMode.EXECUTE,
+        executor,
+        "deepseek-v4-pro",
+    )
+
+    output = stdout.getvalue()
+    assert "\033[1;22r" in output
+    assert "\033[23;1H\033[2K" in output
+    assert "Send a message..." in output
+    assert "\033[24;1H\033[2K" in output
+    assert "Default permissions" in output
+    assert "shift+tab to cycle" in output
+    assert "deepseek-v4-pro" in output
+
+
+def test_fixed_console_footer_commits_input_to_scroll_region(monkeypatch, tmp_path) -> None:
+    executor = create_default_executor(tmp_path)
+    stdout = StringIO()
+    keys = iter(["h", "i", "\r"])
+    monkeypatch.setitem(sys.modules, "msvcrt", SimpleNamespace(getwch=lambda: next(keys)))
+    monkeypatch.setattr(tui.shutil, "get_terminal_size", lambda fallback: (80, 24))
+
+    result = tui._read_console_line(
+        stdout,
+        tui.AgentMode.EXECUTE,
+        executor,
+        tui.Registry(),
+        model_name="deepseek-v4-pro",
+        fixed_footer=True,
+    )
+
+    output = stdout.getvalue()
+    assert result == "hi\n"
+    assert "\033[23;1H\033[2K" in output
+    assert "\033[22;1H\033[2KYou > hi\n" in output
+
+
+def test_fixed_console_footer_permission_toggle_redraws_status(monkeypatch, tmp_path) -> None:
+    executor = create_default_executor(tmp_path)
+    stdout = StringIO()
+    keys = iter(["\x00", "\x0f", "q", "u", "i", "t", "\r"])
+    monkeypatch.setitem(sys.modules, "msvcrt", SimpleNamespace(getwch=lambda: next(keys)))
+    monkeypatch.setattr(tui.shutil, "get_terminal_size", lambda fallback: (80, 24))
+
+    tui._read_console_line(
+        stdout,
+        tui.AgentMode.EXECUTE,
+        executor,
+        tui.Registry(),
+        model_name="deepseek-v4-pro",
+        fixed_footer=True,
+    )
+
+    output = stdout.getvalue()
+    assert "Auto-review" in output
+    assert "[permissions]" not in output
+    assert executor.permission_manager.mode == PermissionMode.STRICT
+
+
+def test_fixed_console_footer_adapts_to_narrow_terminal(monkeypatch, tmp_path) -> None:
+    executor = create_default_executor(tmp_path)
+    stdout = StringIO()
+    monkeypatch.setattr(tui.shutil, "get_terminal_size", lambda fallback: (32, 10))
+
+    tui._render_console_footer(
+        stdout,
+        tui.AgentMode.EXECUTE,
+        executor,
+        "deepseek-v4-pro-with-long-name",
+    )
+
+    status = stdout.getvalue().split("\033[10;1H\033[2K", 1)[1].split(tui.RESET, 1)[0]
+    assert tui._visible_len(status) <= 32
