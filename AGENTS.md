@@ -17,7 +17,7 @@ MonkeyCode 是一个使用 Python 实现的终端 AI 编程助手，目标形态
 1. 启动 MonkeyCode。
 2. 输入一段真实的对话请求。
 3. 观察 MonkeyCode 是否正确调用工具、生成回复。
-4. 对照 checklist.md 逐项验收。
+4. 对照当前功能目录中的 `checklist.md` 逐项验收，例如 `docs/features/subagent-worktree/checklist.md`。
 
 ## Agent skills
 

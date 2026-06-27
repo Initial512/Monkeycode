@@ -20,10 +20,10 @@ MonkeyCode 当前是一个 Python 终端 AI 编程助手，已有能力包括：
 
 本轮已按 `mew-spec` 流程把 MCP 章节落到四份文档：
 
-- `spec.md`
-- `plan.md`
-- `task.md`
-- `checklist.md`
+- `docs/features/subagent-worktree/spec.md`
+- `docs/features/subagent-worktree/plan.md`
+- `docs/features/subagent-worktree/task.md`
+- `docs/features/subagent-worktree/checklist.md`
 
 已实现 MCP Client v1：
 
@@ -74,7 +74,7 @@ MonkeyCode 当前是一个 Python 终端 AI 编程助手，已有能力包括：
 - `README.md`
   - 重写为干净 UTF-8 中文文档。
   - 新增 MCP 配置、工具命名和 Plan Mode 边界说明。
-- `spec.md`、`plan.md`、`task.md`、`checklist.md`
+- `docs/features/subagent-worktree/` 中的 `spec.md`、`plan.md`、`task.md`、`checklist.md`
   - 已覆盖为 MCP 章节内容。
 
 ## 已验证结果
@@ -184,7 +184,7 @@ stage=done
 1. 读取 `进度.md`。
 2. 运行 `git status --short`，确认工作区和这里记录是否一致。
 3. 如需提交，先决定是否把 MCP 之前遗留的 TUI/权限改动一起提交，还是只提交 MCP 相关文件。
-4. 如继续下一章功能，继续使用 `mew-spec`，先更新 `spec.md`、`plan.md`、`task.md`、`checklist.md`，再实现。
+4. 如继续下一章功能，继续使用 `mew-spec`，在对应的 `docs/features/<feature>/` 中先更新 `spec.md`、`plan.md`、`task.md`、`checklist.md`，再实现。
 
 ## 新对话第一句话建议
 

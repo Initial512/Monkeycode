@@ -114,6 +114,21 @@ def test_startup_banner_contains_claude_style_panel_and_pixel_monkey() -> None:
     assert "-" in banner
 
 
+def test_interactive_startup_clears_old_terminal_content(monkeypatch) -> None:
+    stdout = StringIO()
+    monkeypatch.setattr(tui, "_should_use_fixed_footer", lambda stdin, output: True)
+    monkeypatch.setattr(tui, "_render_console_footer", lambda *args, **kwargs: None)
+    monkeypatch.setattr(tui, "_teardown_console_footer", lambda *args, **kwargs: None)
+    monkeypatch.setattr(tui, "_read_user_input", lambda *args, **kwargs: "quit\n")
+
+    code = run_chat_loop(config(), FakeProvider(), stdin=StringIO(), stdout=stdout)
+
+    output = stdout.getvalue()
+    assert code == 0
+    assert output.startswith(tui.CLEAR_TERMINAL_VIEW)
+    assert output.index(tui.CLEAR_TERMINAL_VIEW) < output.index("MonkeyCode")
+
+
 def test_exit_command_does_not_call_provider() -> None:
     provider = FakeProvider()
 
@@ -730,9 +745,11 @@ def test_fixed_console_footer_renders_input_and_status_rows(monkeypatch, tmp_pat
     )
 
     output = stdout.getvalue()
-    assert "\033[1;22r" in output
-    assert "\033[23;1H\033[2K" in output
+    assert "\033[1;20r" in output
+    assert "\033[21;1H\033[2K" + tui.DIM + "-" * 80 in output
+    assert "\033[22;1H\033[2K" in output
     assert "Send a message..." in output
+    assert "\033[23;1H\033[2K" + tui.DIM + "-" * 80 in output
     assert "\033[24;1H\033[2K" in output
     assert "Default permissions" in output
     assert "shift+tab to cycle" in output
@@ -753,10 +770,12 @@ def test_fixed_console_footer_expands_to_show_multiline_input(monkeypatch, tmp_p
     )
 
     output = stdout.getvalue()
-    assert "\033[22;1H\033[2K" in output
+    assert "\033[20;1H\033[2K" + tui.DIM + "-" * 80 in output
+    assert "\033[21;1H\033[2K" in output
     assert "first" in output
-    assert "\033[23;1H\033[2K" in output
+    assert "\033[22;1H\033[2K" in output
     assert "second" in output
+    assert "\033[23;1H\033[2K" + tui.DIM + "-" * 80 in output
     assert "\033[24;1H\033[2K" in output
 
 
@@ -778,8 +797,27 @@ def test_fixed_console_footer_commits_input_to_scroll_region(monkeypatch, tmp_pa
 
     output = stdout.getvalue()
     assert result == "hi\n"
-    assert "\033[23;1H\033[2K" in output
-    assert "\033[22;1H\033[2KYou > hi\n" in output
+    assert "\033[21;1H\033[2K" in output
+    assert "\033[20;1H\033[2KYou > hi\n" in output
+
+
+def test_fixed_console_footer_uses_ime_compatible_line_input(monkeypatch) -> None:
+    stdout = StringIO()
+    stdin = StringIO("中文输入\n")
+    monkeypatch.setattr(tui.shutil, "get_terminal_size", lambda fallback: (80, 24))
+
+    result = tui._read_user_input(
+        stdin,
+        stdout,
+        tui.AgentMode.EXECUTE,
+        None,
+        tui.Registry(),
+        model_name="deepseek-v4-pro",
+        fixed_footer=True,
+    )
+
+    assert result == "中文输入\n"
+    assert "\033[20;1H\033[2KYou > 中文输入\n" in stdout.getvalue()
 
 
 def test_fixed_console_footer_permission_toggle_redraws_status(monkeypatch, tmp_path) -> None:

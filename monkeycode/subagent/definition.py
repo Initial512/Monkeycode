@@ -40,7 +40,7 @@ class Definition:
     disallowed_tools: list[str] = field(default_factory=list)
     model: str = "inherit"
     max_turns: int = 0
-    permission_mode: PermissionMode = PermissionMode.DEFAULT
+    permission_mode: PermissionMode | None = None
     dont_ask: bool = False
     background: bool = False
     isolation: str = "none"

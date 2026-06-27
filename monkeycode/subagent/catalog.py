@@ -4,7 +4,6 @@ import os
 import sys
 from pathlib import Path
 
-from monkeycode.permissions import PermissionMode
 from monkeycode.subagent.definition import Definition, Source
 from monkeycode.subagent.embed import builtin_definitions
 from monkeycode.subagent.parser import parse_file
@@ -40,7 +39,6 @@ class Catalog:
             description="Fork-based subagent",
             model="inherit",
             max_turns=25,
-            permission_mode=PermissionMode.DEFAULT,
             source=Source.BUILTIN,
         )
 

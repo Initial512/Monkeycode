@@ -192,7 +192,12 @@ class AgentTool:
                 disallowed=definition.disallowed_tools,
             )
         )
-        permission_mode = PermissionMode.ALLOW if definition.dont_ask else definition.permission_mode
+        if definition.dont_ask:
+            permission_mode = PermissionMode.ALLOW
+        elif definition.permission_mode is not None:
+            permission_mode = definition.permission_mode
+        else:
+            permission_mode = parent_executor.permission_manager.mode
         rule_store = parent_executor.permission_manager.rule_store
         if workspace_root.resolve() != parent_executor.context.workspace_root.resolve():
             isolated_store = PermissionRuleStore.load(workspace_root)

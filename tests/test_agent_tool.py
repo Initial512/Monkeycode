@@ -270,7 +270,6 @@ def test_agent_tool_call_can_request_worktree_isolation(tmp_path: Path) -> None:
         Definition(
             name="general-purpose",
             description="general agent",
-            dont_ask=True,
             source=Source.BUILTIN,
         )
     )
@@ -315,7 +314,6 @@ def test_requested_worktree_isolation_keeps_committed_witness_out_of_main_tree(
         Definition(
             name="general-purpose",
             description="general agent",
-            dont_ask=True,
             source=Source.BUILTIN,
         )
     )

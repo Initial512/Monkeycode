@@ -51,7 +51,7 @@ STATUS_GRAY = "\033[90m"
 STATUS_INDENT = "  "
 CLEAR_TERMINAL_VIEW = "\033[2J\033[3J\033[H"
 ACCENT_CODES = [202, 208, 214, 179, 141, 111, 79, 203]
-FIXED_FOOTER_ROWS = 2
+FIXED_FOOTER_ROWS = 4
 INPUT_PLACEHOLDER = "Send a message..."
 
 
@@ -576,9 +576,11 @@ def run_chat_loop(
         _dispatch_loop_hook(state, "session.resumed")
     else:
         _dispatch_loop_hook(state, "session.started")
+    fixed_footer = _should_use_fixed_footer(stdin, stdout)
+    if fixed_footer:
+        _clear_terminal_view(stdout)
     _write_text(stdout, render_startup_banner(config))
     stdout.flush()
-    fixed_footer = _should_use_fixed_footer(stdin, stdout)
 
     while True:
         _consume_task_notifications(state, stdout)
@@ -872,6 +874,16 @@ def _read_user_input(
     model_name: str = "",
     fixed_footer: bool = False,
 ) -> str:
+    if fixed_footer:
+        # Windows IME 需要 cooked console input 才能先完成拼音组合并提交最终
+        # Unicode 文本。msvcrt.getwch() 会截获原始字母键，使候选词无法进入缓冲区。
+        text = stdin.readline()
+        if not text:
+            _teardown_console_footer(stdout)
+            return ""
+        committed = text.rstrip("\r\n")
+        _commit_console_footer_input(stdout, committed)
+        return committed + "\n"
     if _should_use_console_reader(stdin):
         return _read_console_line(
             stdout,
@@ -1318,17 +1330,19 @@ def _render_console_footer(
         return
     state = footer_state or ConsoleFooterState()
     status_row = lines
+    bottom_rule_row = status_row - 1
     buffer_text = "".join(buffer or [])
     prefix = f"{BLUE}›{RESET} "
     continuation_prefix = "  "
     available = max(1, columns - _visible_len(prefix))
     logical_lines = buffer_text.split("\n") if buffer_text else [""]
-    max_input_rows = max(1, lines - 3)
+    max_input_rows = max(1, lines - 5)
     shown_lines = logical_lines[-max_input_rows:]
     input_rows = len(shown_lines)
-    content_bottom = lines - input_rows - 1
-    first_input_row = content_bottom + 1
-    previous_first_input_row = lines - max(1, state.input_rows)
+    first_input_row = bottom_rule_row - input_rows
+    top_rule_row = first_input_row - 1
+    content_bottom = top_rule_row - 1
+    previous_top_rule_row = lines - max(1, state.input_rows) - 3
 
     permission = (
         _permission_mode_label(tool_executor.permission_manager.mode)
@@ -1348,8 +1362,10 @@ def _render_console_footer(
     status = f"{left}{' ' * gap}{right}"
 
     _write_text(stdout, f"\033[1;{content_bottom}r")
-    for row in range(min(first_input_row, previous_first_input_row), status_row):
+    for row in range(min(top_rule_row, previous_top_rule_row), status_row + 1):
         _write_text(stdout, f"\033[{row};1H\033[2K")
+    rule = "-" * columns
+    _write_text(stdout, f"\033[{top_rule_row};1H\033[2K{DIM}{rule}{RESET}")
     visible_lines: list[str] = []
     for index, line in enumerate(shown_lines):
         visible = _tail_by_visible_width(line, available)
@@ -1363,6 +1379,7 @@ def _render_console_footer(
             remaining = max(0, available - _visible_len(visible))
             input_content += f"{DIM}{hint[:remaining]}{RESET}"
         _write_text(stdout, f"\033[{row};1H\033[2K{line_prefix}{input_content}")
+    _write_text(stdout, f"\033[{bottom_rule_row};1H\033[2K{DIM}{rule}{RESET}")
     _write_text(stdout, f"\033[{status_row};1H\033[2K{DIM}{status}{RESET}")
     cursor_column = min(
         columns,
@@ -1395,9 +1412,9 @@ def _commit_console_footer_input(
 ) -> None:
     _, lines = shutil.get_terminal_size(fallback=(80, 24))
     state = footer_state or ConsoleFooterState()
-    content_bottom = max(1, lines - FIXED_FOOTER_ROWS)
-    first_input_row = max(1, lines - max(1, state.input_rows))
-    for row in range(first_input_row, lines + 1):
+    content_bottom = max(1, lines - max(1, state.input_rows) - 3)
+    top_rule_row = content_bottom + 1
+    for row in range(top_rule_row, lines + 1):
         _write_text(stdout, f"\033[{row};1H\033[2K")
     _write_text(stdout, f"\033[1;{content_bottom}r")
     _write_text(stdout, f"\033[{content_bottom};1H\033[2KYou > {text}\n")
@@ -1413,8 +1430,8 @@ def _teardown_console_footer(
     _, lines = shutil.get_terminal_size(fallback=(80, 24))
     state = footer_state or ConsoleFooterState()
     _write_text(stdout, "\033[r")
-    first_input_row = max(1, lines - max(1, state.input_rows))
-    for row in range(first_input_row, lines + 1):
+    top_rule_row = max(1, lines - max(1, state.input_rows) - 2)
+    for row in range(top_rule_row, lines + 1):
         _write_text(stdout, f"\033[{row};1H\033[2K")
     _write_text(stdout, f"\033[{lines};1H\n")
     state.input_rows = 1

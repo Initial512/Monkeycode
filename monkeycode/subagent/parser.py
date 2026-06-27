@@ -54,11 +54,12 @@ def parse_definition(data: bytes | str, file_path: str, source: Source) -> Defin
 
     permission_raw = str(fm.get("permissionMode") or "").strip()
     dont_ask = permission_raw == "dontAsk"
-    permission_mode = PermissionMode.DEFAULT
+    permission_mode = None
     if permission_raw and not dont_ask:
         try:
             permission_mode = PermissionMode(permission_raw)
         except ValueError:
+            permission_mode = PermissionMode.DEFAULT
             print(
                 f'agent {name}: unknown permissionMode "{permission_raw}", defaulting to default',
                 file=sys.stderr,

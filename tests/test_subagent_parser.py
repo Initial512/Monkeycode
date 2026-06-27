@@ -36,7 +36,7 @@ def test_parse_definition_full_frontmatter() -> None:
     assert definition.model == "haiku"
     assert definition.max_turns == 7
     assert definition.dont_ask is True
-    assert definition.permission_mode == PermissionMode.DEFAULT
+    assert definition.permission_mode is None
     assert definition.background is True
     assert definition.system_prompt == "body text\n"
 
@@ -50,6 +50,16 @@ def test_parse_definition_accepts_provider_model_id(capsys) -> None:
 
     assert definition.model == "deepseek-v4-flash"
     assert capsys.readouterr().err == ""
+
+
+def test_parse_definition_preserves_explicit_permission_mode() -> None:
+    definition = parse_definition(
+        b"---\nname: guarded\ndescription: guarded agent\npermissionMode: default\n---\nbody\n",
+        "guarded.md",
+        Source.PROJECT,
+    )
+
+    assert definition.permission_mode == PermissionMode.DEFAULT
 
 
 def test_parse_definition_ignores_zero_width_spaces() -> None:
