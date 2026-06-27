@@ -294,11 +294,11 @@ def test_windows_console_vt_shift_tab_cycles_permission(monkeypatch, tmp_path) -
     provider = FakeProvider()
     executor = create_default_executor(tmp_path)
     stdout = StringIO()
-    keys = iter(["\x1b", "[", "Z", "q", "u", "i", "t", "\r"])
+    keys = ["\x1b", "[", "Z", "q", "u", "i", "t", "\r"]
     monkeypatch.setitem(
         sys.modules,
         "msvcrt",
-        SimpleNamespace(getwch=lambda: next(keys), kbhit=lambda: True),
+        SimpleNamespace(getwch=lambda: keys.pop(0), kbhit=lambda: bool(keys)),
     )
     monkeypatch.setattr(tui, "_should_use_console_reader", lambda stdin: True)
 
@@ -688,6 +688,35 @@ def test_windows_console_paste_slash_command_does_not_render_per_character(monke
     assert "execute" in output
 
 
+def test_windows_console_multiline_paste_is_returned_as_one_input(monkeypatch) -> None:
+    stdout = StringIO()
+    pasted = list("first\r\nsecond")
+    keys = pasted + ["\r"]
+
+    class FakeMsvcrt:
+        paste_chars_remaining = len(pasted)
+
+        def getwch(self):
+            char = keys.pop(0)
+            if self.paste_chars_remaining:
+                self.paste_chars_remaining -= 1
+            return char
+
+        def kbhit(self):
+            return self.paste_chars_remaining > 0
+
+    monkeypatch.setitem(sys.modules, "msvcrt", FakeMsvcrt())
+
+    result = tui._read_console_line(
+        stdout,
+        tui.AgentMode.EXECUTE,
+        None,
+        tui.Registry(),
+    )
+
+    assert result == "first\nsecond\n"
+
+
 def test_fixed_console_footer_renders_input_and_status_rows(monkeypatch, tmp_path) -> None:
     executor = create_default_executor(tmp_path)
     stdout = StringIO()
@@ -708,6 +737,27 @@ def test_fixed_console_footer_renders_input_and_status_rows(monkeypatch, tmp_pat
     assert "Default permissions" in output
     assert "shift+tab to cycle" in output
     assert "deepseek-v4-pro" in output
+
+
+def test_fixed_console_footer_expands_to_show_multiline_input(monkeypatch, tmp_path) -> None:
+    executor = create_default_executor(tmp_path)
+    stdout = StringIO()
+    monkeypatch.setattr(tui.shutil, "get_terminal_size", lambda fallback: (80, 24))
+
+    tui._render_console_footer(
+        stdout,
+        tui.AgentMode.EXECUTE,
+        executor,
+        "deepseek-v4-pro",
+        list("first\nsecond"),
+    )
+
+    output = stdout.getvalue()
+    assert "\033[22;1H\033[2K" in output
+    assert "first" in output
+    assert "\033[23;1H\033[2K" in output
+    assert "second" in output
+    assert "\033[24;1H\033[2K" in output
 
 
 def test_fixed_console_footer_commits_input_to_scroll_region(monkeypatch, tmp_path) -> None:

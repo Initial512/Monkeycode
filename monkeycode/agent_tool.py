@@ -76,6 +76,14 @@ class AgentTool:
                 "model": {"type": "string"},
                 "run_in_background": {"type": "boolean"},
                 "name": {"type": "string"},
+                "isolation": {
+                    "type": "string",
+                    "enum": ["none", "worktree"],
+                    "description": (
+                        "Execution isolation for this call. Use worktree to run all child "
+                        "file and command tools in a dedicated Git worktree."
+                    ),
+                },
             },
             "required": ["prompt"],
         }
@@ -100,6 +108,9 @@ class AgentTool:
         definition = self.catalog.resolve(subagent_type)
         if definition is None:
             return _error("unknown_subagent_type", f"unknown subagent_type: {subagent_type}")
+        isolation = str(arguments.get("isolation", definition.isolation)).strip()
+        if isolation not in {"none", "worktree"}:
+            return _error("invalid_isolation", f"unknown isolation: {isolation}")
 
         background = bool(arguments.get("run_in_background") or definition.background or definition.is_fork())
         if background and not self.bg_enabled:
@@ -117,7 +128,7 @@ class AgentTool:
         task_name = str(arguments.get("name") or arguments.get("description") or definition.name)
         lease = None
         workspace_root = context.workspace_root
-        if definition.isolation == "worktree":
+        if isolation == "worktree":
             if self.worktree_manager is None:
                 return _error("worktree_unavailable", "Worktree isolation is not configured")
             requested_name = str(arguments.get("name") or "").strip()

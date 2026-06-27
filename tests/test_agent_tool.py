@@ -71,6 +71,34 @@ class ConcurrentToolWritingProvider(TextProvider):
         yield StreamEvent(type="done")
 
 
+class WitnessCommitProvider(TextProvider):
+    def stream_chat(self, messages, tools=None, *, allow_tool_calls=True, prompt_payload=None):
+        self.calls.append((list(messages), tools, prompt_payload))
+        if len(self.calls) == 1:
+            tool_call = ToolCall(
+                id="write_witness",
+                name="write_file",
+                arguments_json="",
+                arguments={"path": "witness.txt", "content": "modified by isolated worker"},
+            )
+            yield StreamEvent(type="tool_call", tool_call=tool_call)
+        elif len(self.calls) == 2:
+            tool_call = ToolCall(
+                id="commit_witness",
+                name="run_command",
+                arguments_json="",
+                arguments={
+                    "command": (
+                        'git add witness.txt && git commit -m "modify witness in isolated worker"'
+                    )
+                },
+            )
+            yield StreamEvent(type="tool_call", tool_call=tool_call)
+        else:
+            yield StreamEvent(type="text_delta", text="isolated commit complete")
+        yield StreamEvent(type="done")
+
+
 def make_tool(tmp_path: Path):
     catalog = Catalog()
     catalog.add(
@@ -103,6 +131,7 @@ def test_agent_tool_definition_exposes_available_subagents(tmp_path: Path) -> No
     assert "Available subagents (1)" in tool.description
     assert "tester: test agent" in tool.description
     assert tool.parameters_schema["properties"]["subagent_type"]["enum"] == ["tester"]
+    assert tool.parameters_schema["properties"]["isolation"]["enum"] == ["none", "worktree"]
 
 
 def test_agent_tool_unknown_subagent(tmp_path: Path) -> None:
@@ -226,6 +255,110 @@ def test_agent_tool_runs_isolated_agent_in_worktree(tmp_path: Path) -> None:
     prompt = parent.provider.calls[0][2].stable_system_text
     assert "<worktree_isolation>" in prompt
     assert "workers\\one" in prompt or "workers/one" in prompt
+
+
+def test_agent_tool_call_can_request_worktree_isolation(tmp_path: Path) -> None:
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_path, check=True)
+    (tmp_path / "tracked.txt").write_text("main", encoding="utf-8")
+    subprocess.run(["git", "add", "tracked.txt"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-m", "base"], cwd=tmp_path, check=True)
+
+    catalog = Catalog()
+    catalog.add(
+        Definition(
+            name="general-purpose",
+            description="general agent",
+            dont_ask=True,
+            source=Source.BUILTIN,
+        )
+    )
+    provider = ToolWritingProvider()
+    executor = create_default_executor(tmp_path, permission_mode="allow")
+    parent = AgentRunner(provider, tool_executor=executor)
+    tool = AgentTool(
+        catalog,
+        Manager(),
+        parent=parent,
+        worktree_manager=WorktreeManager(tmp_path),
+    )
+
+    result = tool.execute(
+        {
+            "prompt": "write",
+            "subagent_type": "general-purpose",
+            "isolation": "worktree",
+            "name": "workers/requested",
+        },
+        ToolContext(tmp_path),
+    )
+
+    worktree = tmp_path / ".monkeycode" / "worktrees" / "workers" / "requested"
+    assert result.success is True
+    assert (worktree / "child.txt").read_text(encoding="utf-8") == "isolated"
+    assert not (tmp_path / "child.txt").exists()
+
+
+def test_requested_worktree_isolation_keeps_committed_witness_out_of_main_tree(
+    tmp_path: Path,
+) -> None:
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_path, check=True)
+    (tmp_path / "witness.txt").write_text("original content from main agent", encoding="utf-8")
+    subprocess.run(["git", "add", "witness.txt"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-m", "base"], cwd=tmp_path, check=True)
+
+    catalog = Catalog()
+    catalog.add(
+        Definition(
+            name="general-purpose",
+            description="general agent",
+            dont_ask=True,
+            source=Source.BUILTIN,
+        )
+    )
+    provider = WitnessCommitProvider()
+    executor = create_default_executor(tmp_path, permission_mode="allow")
+    parent = AgentRunner(provider, tool_executor=executor)
+    tool = AgentTool(
+        catalog,
+        Manager(),
+        parent=parent,
+        worktree_manager=WorktreeManager(tmp_path),
+    )
+
+    result = tool.execute(
+        {
+            "prompt": (
+                '把 witness.txt 的内容改成 "modified by isolated worker"，然后用 git 提交。'
+            ),
+            "subagent_type": "general-purpose",
+            "isolation": "worktree",
+            "name": "workers/witness",
+        },
+        ToolContext(tmp_path),
+    )
+
+    worktree = tmp_path / ".monkeycode" / "worktrees" / "workers" / "witness"
+    assert result.success is True
+    assert (tmp_path / "witness.txt").read_text(encoding="utf-8") == (
+        "original content from main agent"
+    )
+    assert (worktree / "witness.txt").read_text(encoding="utf-8") == (
+        "modified by isolated worker"
+    )
+    assert (
+        subprocess.run(
+            ["git", "log", "-1", "--format=%s"],
+            cwd=worktree,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        == "modify witness in isolated worker"
+    )
 
 
 def test_isolated_agent_tools_use_worktree_cwd_and_retain_dirty_changes(tmp_path: Path) -> None:

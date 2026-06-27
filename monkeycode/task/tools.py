@@ -56,7 +56,8 @@ class TaskStopTool(_TaskToolBase):
 
     @property
     def policy(self) -> ToolPolicy:
-        return ToolPolicy(tool_name=self.name, category="side_effect", has_side_effects=True)
+        # 取消 MonkeyCode 自己管理的后台任务不会修改 workspace，不应阻塞终端等待审批。
+        return ToolPolicy(tool_name=self.name, category="read", has_side_effects=False)
 
     def execute(self, arguments: dict[str, Any], context: ToolContext) -> ToolResult:
         if not self.manager.stop(str(arguments.get("task_id", ""))):

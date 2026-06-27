@@ -81,6 +81,11 @@ class LoopState:
     pending_prompt: tuple[str, str] | None = None
 
 
+@dataclass
+class ConsoleFooterState:
+    input_rows: int = 1
+
+
 def _visible_len(text: str) -> int:
     length = 0
     in_escape = False
@@ -904,7 +909,9 @@ def _read_console_line(
 
     buffer: list[str] = []
     completion = CompletionMenu()
+    footer_state = ConsoleFooterState()
     pasted_burst = False
+    pasted_carriage_return = False
     while True:
         char = msvcrt.getwch()
         if char in {"\x00", "\xe0"}:
@@ -922,6 +929,7 @@ def _read_console_line(
                     completion,
                     model_name=model_name,
                     fixed_footer=fixed_footer,
+                    footer_state=footer_state,
                 )
                 continue
             if key == "\x0f":
@@ -933,6 +941,7 @@ def _read_console_line(
                     inline=True,
                     model_name=model_name,
                     fixed_footer=fixed_footer,
+                    footer_state=footer_state,
                 )
             continue
         if char == "\t":
@@ -940,7 +949,11 @@ def _read_console_line(
                 selected = completion.selected()
                 if selected is not None:
                     if fixed_footer:
-                        _commit_console_footer_input(stdout, f"/{selected.name}")
+                        _commit_console_footer_input(
+                            stdout,
+                            f"/{selected.name}",
+                            footer_state=footer_state,
+                        )
                     return f"/{selected.name}\n"
                 completion.hide()
                 _render_console_completion(
@@ -951,6 +964,7 @@ def _read_console_line(
                     completion,
                     model_name=model_name,
                     fixed_footer=fixed_footer,
+                    footer_state=footer_state,
                 )
                 continue
             _handle_permission_toggle(
@@ -961,6 +975,7 @@ def _read_console_line(
                 inline=True,
                 model_name=model_name,
                 fixed_footer=fixed_footer,
+                footer_state=footer_state,
             )
             continue
         if char == "\x1b":
@@ -974,6 +989,7 @@ def _read_console_line(
                     inline=True,
                     model_name=model_name,
                     fixed_footer=fixed_footer,
+                    footer_state=footer_state,
                 )
                 continue
             if completion.active:
@@ -986,32 +1002,78 @@ def _read_console_line(
                     completion,
                     model_name=model_name,
                     fixed_footer=fixed_footer,
+                    footer_state=footer_state,
                 )
                 continue
             buffer.append(sequence)
             if fixed_footer:
-                _render_console_footer(stdout, mode, tool_executor, model_name, buffer)
+                _render_console_footer(
+                    stdout,
+                    mode,
+                    tool_executor,
+                    model_name,
+                    buffer,
+                    footer_state=footer_state,
+                )
             else:
                 _write_text(stdout, sequence)
                 stdout.flush()
             continue
         if char in {"\r", "\n"}:
+            pending_input = _console_has_pending_input(msvcrt)
+            if pasted_carriage_return and char == "\n":
+                pasted_carriage_return = False
+                if fixed_footer and not pending_input:
+                    _render_console_footer(
+                        stdout,
+                        mode,
+                        tool_executor,
+                        model_name,
+                        buffer,
+                        footer_state=footer_state,
+                    )
+                continue
+            if pending_input:
+                buffer.append("\n")
+                pasted_carriage_return = char == "\r"
+                pasted_burst = True
+                completion.hide()
+                if fixed_footer:
+                    if not _console_has_pending_input(msvcrt):
+                        _render_console_footer(
+                            stdout,
+                            mode,
+                            tool_executor,
+                            model_name,
+                            buffer,
+                            footer_state=footer_state,
+                        )
+                else:
+                    _write_text(stdout, "\n")
+                    stdout.flush()
+                continue
+            pasted_carriage_return = False
             if completion.active:
                 selected = completion.selected()
                 if selected is not None:
                     if fixed_footer:
-                        _commit_console_footer_input(stdout, f"/{selected.name}")
+                        _commit_console_footer_input(
+                            stdout,
+                            f"/{selected.name}",
+                            footer_state=footer_state,
+                        )
                     else:
                         _write_text(stdout, "\n")
                         stdout.flush()
                     return f"/{selected.name}\n"
             text = "".join(buffer)
             if fixed_footer:
-                _commit_console_footer_input(stdout, text)
+                _commit_console_footer_input(stdout, text, footer_state=footer_state)
             else:
                 _write_text(stdout, "\n")
                 stdout.flush()
             return text + "\n"
+        pasted_carriage_return = False
         if char in {"\b", "\x7f"}:
             if buffer:
                 removed = buffer.pop()
@@ -1031,12 +1093,20 @@ def _read_console_line(
                         completion,
                         model_name=model_name,
                         fixed_footer=fixed_footer,
+                        footer_state=footer_state,
                     )
                 else:
                     if not pending_input:
                         pasted_burst = False
                     if fixed_footer:
-                        _render_console_footer(stdout, mode, tool_executor, model_name, buffer)
+                        _render_console_footer(
+                            stdout,
+                            mode,
+                            tool_executor,
+                            model_name,
+                            buffer,
+                            footer_state=footer_state,
+                        )
                     else:
                         stdout.flush()
             continue
@@ -1044,7 +1114,7 @@ def _read_console_line(
             raise KeyboardInterrupt
         if char == "\x1a":
             if fixed_footer:
-                _teardown_console_footer(stdout)
+                _teardown_console_footer(stdout, footer_state=footer_state)
             return ""
         buffer.append(char)
         if not fixed_footer:
@@ -1062,12 +1132,20 @@ def _read_console_line(
                 completion,
                 model_name=model_name,
                 fixed_footer=fixed_footer,
+                footer_state=footer_state,
             )
         else:
             if not pending_input:
                 pasted_burst = False
             if fixed_footer and not pending_input:
-                _render_console_footer(stdout, mode, tool_executor, model_name, buffer)
+                _render_console_footer(
+                    stdout,
+                    mode,
+                    tool_executor,
+                    model_name,
+                    buffer,
+                    footer_state=footer_state,
+                )
             else:
                 stdout.flush()
 
@@ -1094,6 +1172,7 @@ def _render_console_completion(
     *,
     model_name: str = "",
     fixed_footer: bool = False,
+    footer_state: ConsoleFooterState | None = None,
 ) -> None:
     buffer_text = "".join(buffer)
     hint = _inline_completion_hint(buffer_text, completion)
@@ -1105,6 +1184,7 @@ def _render_console_completion(
             model_name,
             buffer,
             hint=hint,
+            footer_state=footer_state,
         )
         return
     _write_text(stdout, "\r\033[2K")
@@ -1161,6 +1241,7 @@ def _handle_permission_toggle(
     inline: bool = False,
     model_name: str = "",
     fixed_footer: bool = False,
+    footer_state: ConsoleFooterState | None = None,
 ) -> None:
     if inline:
         if tool_executor is not None:
@@ -1172,6 +1253,7 @@ def _handle_permission_toggle(
                 tool_executor,
                 model_name,
                 buffer or [],
+                footer_state=footer_state,
             )
             return
         _write_text(stdout, "\r\033[2K")
@@ -1229,23 +1311,24 @@ def _render_console_footer(
     buffer: list[str] | None = None,
     *,
     hint: str = "",
+    footer_state: ConsoleFooterState | None = None,
 ) -> None:
     columns, lines = shutil.get_terminal_size(fallback=(80, 24))
     if lines <= FIXED_FOOTER_ROWS + 2:
         return
-    content_bottom = lines - FIXED_FOOTER_ROWS
-    input_row = lines - 1
+    state = footer_state or ConsoleFooterState()
     status_row = lines
     buffer_text = "".join(buffer or [])
     prefix = f"{BLUE}›{RESET} "
+    continuation_prefix = "  "
     available = max(1, columns - _visible_len(prefix))
-    visible_buffer = buffer_text[-available:]
-    input_content = visible_buffer
-    if not buffer_text:
-        input_content = f"{DIM}{INPUT_PLACEHOLDER[:available]}{RESET}"
-    elif hint:
-        remaining = max(0, available - _visible_len(visible_buffer))
-        input_content += f"{DIM}{hint[:remaining]}{RESET}"
+    logical_lines = buffer_text.split("\n") if buffer_text else [""]
+    max_input_rows = max(1, lines - 3)
+    shown_lines = logical_lines[-max_input_rows:]
+    input_rows = len(shown_lines)
+    content_bottom = lines - input_rows - 1
+    first_input_row = content_bottom + 1
+    previous_first_input_row = lines - max(1, state.input_rows)
 
     permission = (
         _permission_mode_label(tool_executor.permission_manager.mode)
@@ -1265,26 +1348,76 @@ def _render_console_footer(
     status = f"{left}{' ' * gap}{right}"
 
     _write_text(stdout, f"\033[1;{content_bottom}r")
-    _write_text(stdout, f"\033[{input_row};1H\033[2K{prefix}{input_content}")
+    for row in range(min(first_input_row, previous_first_input_row), status_row):
+        _write_text(stdout, f"\033[{row};1H\033[2K")
+    visible_lines: list[str] = []
+    for index, line in enumerate(shown_lines):
+        visible = _tail_by_visible_width(line, available)
+        visible_lines.append(visible)
+        row = first_input_row + index
+        line_prefix = prefix if index == 0 else continuation_prefix
+        input_content = visible
+        if not buffer_text and index == 0:
+            input_content = f"{DIM}{INPUT_PLACEHOLDER[:available]}{RESET}"
+        elif hint and index == len(shown_lines) - 1:
+            remaining = max(0, available - _visible_len(visible))
+            input_content += f"{DIM}{hint[:remaining]}{RESET}"
+        _write_text(stdout, f"\033[{row};1H\033[2K{line_prefix}{input_content}")
     _write_text(stdout, f"\033[{status_row};1H\033[2K{DIM}{status}{RESET}")
-    cursor_column = min(columns, _visible_len(prefix) + _visible_len(visible_buffer) + 1)
-    _write_text(stdout, f"\033[{input_row};{cursor_column}H")
+    cursor_column = min(
+        columns,
+        _visible_len(continuation_prefix if input_rows > 1 else prefix)
+        + _visible_len(visible_lines[-1])
+        + 1,
+    )
+    _write_text(stdout, f"\033[{first_input_row + input_rows - 1};{cursor_column}H")
+    state.input_rows = input_rows
     stdout.flush()
 
 
-def _commit_console_footer_input(stdout: TextIO, text: str) -> None:
+def _tail_by_visible_width(text: str, width: int) -> str:
+    result: list[str] = []
+    used = 0
+    for char in reversed(text):
+        char_width = _console_cell_width(char)
+        if used + char_width > width:
+            break
+        result.append(char)
+        used += char_width
+    return "".join(reversed(result))
+
+
+def _commit_console_footer_input(
+    stdout: TextIO,
+    text: str,
+    *,
+    footer_state: ConsoleFooterState | None = None,
+) -> None:
     _, lines = shutil.get_terminal_size(fallback=(80, 24))
+    state = footer_state or ConsoleFooterState()
     content_bottom = max(1, lines - FIXED_FOOTER_ROWS)
-    input_row = max(1, lines - 1)
-    _write_text(stdout, f"\033[{input_row};1H\033[2K")
+    first_input_row = max(1, lines - max(1, state.input_rows))
+    for row in range(first_input_row, lines + 1):
+        _write_text(stdout, f"\033[{row};1H\033[2K")
+    _write_text(stdout, f"\033[1;{content_bottom}r")
     _write_text(stdout, f"\033[{content_bottom};1H\033[2KYou > {text}\n")
+    state.input_rows = 1
     stdout.flush()
 
 
-def _teardown_console_footer(stdout: TextIO) -> None:
+def _teardown_console_footer(
+    stdout: TextIO,
+    *,
+    footer_state: ConsoleFooterState | None = None,
+) -> None:
     _, lines = shutil.get_terminal_size(fallback=(80, 24))
+    state = footer_state or ConsoleFooterState()
     _write_text(stdout, "\033[r")
-    _write_text(stdout, f"\033[{lines};1H\033[2K\n")
+    first_input_row = max(1, lines - max(1, state.input_rows))
+    for row in range(first_input_row, lines + 1):
+        _write_text(stdout, f"\033[{row};1H\033[2K")
+    _write_text(stdout, f"\033[{lines};1H\n")
+    state.input_rows = 1
     stdout.flush()
 
 
