@@ -25,6 +25,7 @@ include = ["monkeycode*"]
 
 [tool.setuptools.package-data]
 "monkeycode.skills.builtin" = ["*/SKILL.md"]
+"monkeycode.subagent.builtin" = ["*.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

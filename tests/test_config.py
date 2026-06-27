@@ -76,6 +76,38 @@ context:
     assert config.context.archive_dir == ".monkeycode/custom-context"
 
 
+def test_loads_subagent_background_flag(tmp_path: Path) -> None:
+    path = write_config(
+        tmp_path,
+        """
+protocol: openai
+model: gpt-test
+base_url: https://example.test/v1
+api_key: sk-secret-value
+enableSubAgentBackground: false
+""",
+    )
+
+    config = load_config(path)
+
+    assert config.enable_subagent_background is False
+    assert config.effective_enable_subagent_background() is False
+
+
+def test_subagent_background_defaults_to_enabled(tmp_path: Path) -> None:
+    path = write_config(
+        tmp_path,
+        """
+protocol: openai
+model: gpt-test
+base_url: https://example.test/v1
+api_key: sk-secret-value
+""",
+    )
+
+    assert load_config(path).effective_enable_subagent_background() is True
+
+
 def test_rejects_invalid_context_config(tmp_path: Path) -> None:
     path = write_config(
         tmp_path,

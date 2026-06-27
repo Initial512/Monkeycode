@@ -4,8 +4,11 @@ import asyncio
 import random
 import sys
 import time
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
+from queue import Empty
+from typing import Any
 from typing import TYPE_CHECKING, TextIO
 
 from monkeycode.agent import AgentRunner
@@ -42,6 +45,10 @@ POWERSHELL_MOJIBAKE_EXIT_COMMANDS = {"\u9518\u7e2cuit"}
 ORANGE = "\033[38;5;208m"
 DIM = "\033[2m"
 RESET = "\033[0m"
+BLUE = "\033[38;5;39m"
+STATUS_GRAY = "\033[90m"
+STATUS_INDENT = "  "
+CLEAR_TERMINAL_VIEW = "\033[2J\033[3J\033[H"
 ACCENT_CODES = [202, 208, 214, 179, 141, 111, 79, 203]
 
 
@@ -60,6 +67,9 @@ class LoopState:
     skill_executor: SkillExecutor
     hook_engine: HookEngine | None
     agent: AgentRunner
+    task_mgr: Any | None = None
+    subagent_catalog: Any | None = None
+    agent_tool: Any | None = None
     mode: AgentMode = AgentMode.EXECUTE
     usage_in: int = 0
     usage_out: int = 0
@@ -79,8 +89,18 @@ def _visible_len(text: str) -> int:
             if char == "m":
                 in_escape = False
             continue
-        length += 1
+        length += _console_cell_width(char)
     return length
+
+
+def _console_cell_width(char: str) -> int:
+    if unicodedata.combining(char):
+        return 0
+    if unicodedata.category(char)[0] == "C":
+        return 0
+    if unicodedata.east_asian_width(char) in {"F", "W"}:
+        return 2
+    return 1
 
 
 def _center(content: str, width: int) -> str:
@@ -168,6 +188,52 @@ class TuiPermissionPrompter:
         if normalized in {"s", "session"}:
             return HumanDecision.ALLOW_SESSION
         return HumanDecision.DENY
+
+
+# 流式文本渲染函数：检测 ● 前缀并套用蓝色渲染 + 代码块边框
+def _write_text_stream(stdout: TextIO, text: str) -> None:
+    lines = text.split(chr(10))
+    in_code_block = getattr(_write_text_stream, '_in_code_block', False)
+    code_block_buffer = getattr(_write_text_stream, '_code_block_buffer', [])
+    for i, line in enumerate(lines):
+        if i > 0:
+            _write_text(stdout, chr(10))
+            stdout.flush()
+        stripped = line.lstrip()
+        if stripped in ('[/代码]', '[/code]'):
+            if code_block_buffer:
+                _write_text(stdout, BLUE + chr(32) + chr(0x250c) + ' code ' + chr(0x2500) * 58 + RESET)
+                for buf_line in code_block_buffer:
+                    _write_text(stdout, chr(10) + BLUE + chr(32) + chr(0x2502) + chr(32) + buf_line + RESET)
+                _write_text(stdout, chr(10) + BLUE + chr(32) + chr(0x2514) + chr(0x2500) * 64 + RESET)
+                code_block_buffer.clear()
+            _write_text_stream._in_code_block = False
+            _write_text_stream._code_block_buffer = []
+            stdout.flush()
+            continue
+        if stripped in ('[代码]', '[code]'):
+            _write_text_stream._in_code_block = True
+            _write_text_stream._code_block_buffer = []
+            continue
+        if in_code_block:
+            code_block_buffer.append(line)
+            _write_text_stream._code_block_buffer = code_block_buffer
+        elif stripped.startswith('●') and len(stripped) > 3 and stripped[3] in (chr(32), chr(9)):
+            _write_text(stdout, f'{BLUE}{line}{RESET}')
+        else:
+            _write_text(stdout, line)
+    if not text.endswith(chr(10)):
+        stdout.flush()
+
+
+def _write_status_line(stdout: TextIO, text: str, *, before: bool = False) -> None:
+    prefix = "\n" if before else ""
+    _write_text(stdout, f"{prefix}{STATUS_INDENT}{STATUS_GRAY}{text}{RESET}\n")
+
+
+def _clear_terminal_view(stdout: TextIO) -> None:
+    _write_text(stdout, CLEAR_TERMINAL_VIEW)
+    stdout.flush()
 
 
 class LoopCommandUI:
@@ -279,6 +345,7 @@ class LoopCommandUI:
         self.state.usage_total = 0
         _dispatch_loop_hook(self.state, "session.cleared")
         _dispatch_loop_hook(self.state, "session.started")
+        _clear_terminal_view(self.stdout)
 
     def list_catalog_skills(self) -> list[SkillSummary]:
         return _skill_summaries(self.state.catalog)
@@ -394,7 +461,7 @@ class LoopCommandUI:
 
 
 def _build_agent(state: LoopState) -> AgentRunner:
-    return AgentRunner(
+    runner = AgentRunner(
         state.provider,
         tool_executor=state.tool_executor,
         config=AgentConfig(
@@ -410,6 +477,9 @@ def _build_agent(state: LoopState) -> AgentRunner:
         active_skills=state.active_skills,
         hook_engine=state.hook_engine,
     )
+    if state.agent_tool is not None:
+        state.agent_tool.set_parent(runner)
+    return runner
 
 
 def _dispatch_loop_hook(state: LoopState, event_name: str) -> None:
@@ -442,6 +512,9 @@ def run_chat_loop(
     skill_catalog: Catalog | None = None,
     active_skills: ActiveSkills | None = None,
     hook_engine: HookEngine | None = None,
+    task_mgr: Any | None = None,
+    subagent_catalog: Any | None = None,
+    agent_tool: Any | None = None,
 ) -> int:
     root = (workspace_root or Path.cwd()).resolve()
     catalog = skill_catalog or Catalog.load(root)
@@ -481,6 +554,9 @@ def run_chat_loop(
         active_skills=active,
         skill_executor=skill_executor,
         hook_engine=hook_engine,
+        task_mgr=task_mgr,
+        subagent_catalog=subagent_catalog,
+        agent_tool=agent_tool,
         agent=None,  # type: ignore[arg-type]
     )
     state.agent = _build_agent(state)
@@ -494,6 +570,7 @@ def run_chat_loop(
     stdout.flush()
 
     while True:
+        _consume_task_notifications(state, stdout)
         _write_text(stdout, _prompt_for_mode(state.mode, tool_executor))
         stdout.flush()
         user_input = _read_user_input(stdin, stdout, state.mode, tool_executor, command_registry)
@@ -536,6 +613,41 @@ def run_chat_loop(
         _run_turn_and_maybe_confirm_plan(state, content, stdout, stdin)
         _write_text(stdout, "\n")
         stdout.flush()
+
+
+def _consume_task_notifications(state: LoopState, stdout: TextIO) -> None:
+    if state.task_mgr is None:
+        return
+    queue = state.task_mgr.subscribe_done()
+    while True:
+        try:
+            task_id = queue.get_nowait()
+        except Empty:
+            return
+        task = state.task_mgr.get(task_id)
+        if task is None:
+            continue
+        text = _build_task_notification(task)
+        state.session.add_user_message(text)
+        if state.archive is not None:
+            state.archive.append_user_message(text)
+        _write_text(stdout, f"\n{text}\n")
+        stdout.flush()
+
+
+def _build_task_notification(task) -> str:
+    if task.err:
+        result = f"Error: {task.err}"
+    else:
+        result = task.result
+    return "\n".join(
+        [
+            "<task-notification>",
+            f'Task {task.id} (name="{task.name}"): {task.status}',
+            f"Result: {result}",
+            "</task-notification>",
+        ]
+    )
 
 
 def _dispatch_slash(text: str, registry: Registry, ui: LoopCommandUI) -> bool:
@@ -675,34 +787,30 @@ def _first_int(data: dict, keys: tuple[str, ...]) -> int | None:
 
 def _consume_event(event: AgentEvent, stdout: TextIO) -> None:
     if event.type == "text_delta" and event.text:
-        _write_text(stdout, event.text)
+        _write_text_stream(stdout, event.text)
         stdout.flush()
         return
     if event.type == "tool_call_started" and event.tool_call:
-        _write_text(stdout, f"\n[tool] {event.tool_call.name} running...\n")
+        _write_status_line(stdout, f"[tool] {event.tool_call.name} running...", before=True)
         stdout.flush()
         return
     if event.type == "tool_result" and event.tool_call and event.tool_result:
         status = "done" if event.tool_result.success else "failed"
-        _write_text(stdout, f"[tool] {event.tool_call.name} {status}\n")
+        _write_status_line(stdout, f"[tool] {event.tool_call.name} {status}")
         if not event.tool_result.success and event.tool_result.error_message:
-            _write_text(stdout, f"{event.tool_result.error_message}\n")
+            _write_status_line(stdout, event.tool_result.error_message)
         stdout.flush()
         return
     if event.type == "mode_changed" and event.mode:
         label = "plan" if event.mode == AgentMode.PLAN else "execute"
-        _write_text(stdout, f"[mode] {label}\n")
+        _write_status_line(stdout, f"[mode] {label}")
         stdout.flush()
         return
     if event.type == "cancelled":
-        _write_text(stdout, "[agent] cancelled\n")
+        _write_status_line(stdout, "[agent] cancelled")
         stdout.flush()
         return
     if event.type == "usage":
-        cache_summary = _cache_summary(event.metadata.get("cache_usage"))
-        if cache_summary:
-            _write_text(stdout, f"\n[cache] {cache_summary}\n")
-            stdout.flush()
         return
     if event.type == "context":
         status = event.metadata.get("context_status")
@@ -714,7 +822,7 @@ def _consume_event(event: AgentEvent, stdout: TextIO) -> None:
         stdout.flush()
         return
     if event.type == "done" and event.stop_reason == "max_iterations":
-        _write_text(stdout, "\n[agent] reached max iterations\n")
+        _write_status_line(stdout, "[agent] reached max iterations", before=True)
         stdout.flush()
 
 
@@ -794,13 +902,14 @@ def _read_console_line(
             return "".join(buffer) + "\n"
         if char in {"\b", "\x7f"}:
             if buffer:
-                buffer.pop()
-                _write_text(stdout, "\b \b")
+                removed = buffer.pop()
+                _erase_console_input_char(stdout, removed)
+                completion_was_active = completion.active
                 _sync_console_completion(buffer, command_registry, completion)
                 pending_input = _console_has_pending_input(msvcrt)
                 if pending_input:
                     pasted_burst = True
-                if completion.active and not pending_input and not pasted_burst:
+                if (completion.active or completion_was_active) and not pending_input and not pasted_burst:
                     _render_console_completion(stdout, mode, tool_executor, buffer, completion)
                 else:
                     if not pending_input:
@@ -823,6 +932,11 @@ def _read_console_line(
             if not pending_input:
                 pasted_burst = False
             stdout.flush()
+
+
+def _erase_console_input_char(stdout: TextIO, char: str) -> None:
+    width = max(1, _visible_len(char))
+    _write_text(stdout, "\b \b" * width)
 
 
 def _sync_console_completion(buffer: list[str], registry: Registry, completion: CompletionMenu) -> None:
@@ -941,7 +1055,7 @@ def _write_context_status(status: ContextStatus, stdout: TextIO, *, manual: bool
     message = _context_status_text(status, manual=manual)
     if not message:
         return
-    _write_text(stdout, f"\n[context] {message}\n")
+    _write_status_line(stdout, f"[context] {message}", before=True)
     stdout.flush()
 
 

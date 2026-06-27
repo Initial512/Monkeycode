@@ -171,6 +171,8 @@ def test_tui_executes_one_tool_round_and_streams_final_reply(tmp_path) -> None:
     assert provider.allow_tool_calls == [True, True]
     assert "[tool] read_file running" in output
     assert "[tool] read_file done" in output
+    assert "\n  \x1b[90m[tool] read_file running...\x1b[0m\n" in output
+    assert "  \x1b[90m[tool] read_file done\x1b[0m\n" in output
     assert "Read it." in output
     assert "sk-secret" not in output
 

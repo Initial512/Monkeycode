@@ -174,6 +174,7 @@ def test_compact_command_prints_status_without_calling_provider() -> None:
     assert code == 0
     assert provider.calls == []
     assert "[context] no compression needed" in stdout.getvalue()
+    assert "\n  \x1b[90m[context] no compression needed\x1b[0m\n" in stdout.getvalue()
 
 
 def test_plan_mode_confirmation_can_switch_back_to_execute_mode(tmp_path) -> None:
@@ -343,7 +344,7 @@ def test_non_gbk_model_output_does_not_crash_windows_stdout() -> None:
     assert code == 0
 
 
-def test_prints_cache_summary_when_provider_reports_cache_usage() -> None:
+def test_hides_cache_summary_when_provider_reports_cache_usage() -> None:
     stdout = StringIO()
 
     code = run_chat_loop(
@@ -354,7 +355,8 @@ def test_prints_cache_summary_when_provider_reports_cache_usage() -> None:
     )
 
     assert code == 0
-    assert "[cache] openai cached=4" in stdout.getvalue()
+    assert "[cache]" not in stdout.getvalue()
+    assert "openai cached=4" not in stdout.getvalue()
 
 
 def test_local_state_writes_session_archive_without_startup_status(tmp_path) -> None:
@@ -524,17 +526,19 @@ def test_commit_skill_injects_prompt_and_calls_provider() -> None:
 def test_clear_command_clears_active_skills() -> None:
     active = ActiveSkills()
     active.activate("commit", "Body")
+    stdout = StringIO()
 
     code = run_chat_loop(
         config(),
         FakeProvider(),
         active_skills=active,
         stdin=StringIO("/clear\nquit\n"),
-        stdout=StringIO(),
+        stdout=stdout,
     )
 
     assert code == 0
     assert active.names() == []
+    assert tui.CLEAR_TERMINAL_VIEW in stdout.getvalue()
 
 
 def test_clear_starts_new_session_archive(tmp_path) -> None:
@@ -551,7 +555,10 @@ def test_clear_starts_new_session_archive(tmp_path) -> None:
     )
 
     assert code == 0
-    assert "已清空当前会话" in stdout.getvalue()
+    output = stdout.getvalue()
+    assert "已清空当前会话" in output
+    assert tui.CLEAR_TERMINAL_VIEW in output
+    assert output.index(tui.CLEAR_TERMINAL_VIEW) < output.index("已清空当前会话")
     sessions = list((tmp_path / ".monkeycode" / "sessions").glob("*.jsonl"))
     assert len(sessions) == 2
 
@@ -611,6 +618,37 @@ def test_windows_console_completion_renders_inline_without_new_rows(monkeypatch)
     assert "\n> /plan" not in output
     assert "\r\033[2KYou > /pl" in output
     assert "[mode] plan" in output
+
+
+def test_windows_console_backspace_erases_wide_character(monkeypatch) -> None:
+    provider = FakeProvider()
+    stdout = StringIO()
+    keys = iter(["\u7684", "\b", "q", "u", "i", "t", "\r"])
+    monkeypatch.setitem(sys.modules, "msvcrt", SimpleNamespace(getwch=lambda: next(keys)))
+    monkeypatch.setattr(tui, "_should_use_console_reader", lambda stdin: True)
+
+    code = tui.run_chat_loop(config(), provider, stdin=StringIO(), stdout=stdout)
+
+    output = stdout.getvalue()
+    assert code == 0
+    assert provider.calls == []
+    assert "\u7684\b \b\b \bq" in output
+
+
+def test_windows_console_backspace_clears_inline_completion_hint(monkeypatch) -> None:
+    provider = FakeProvider()
+    stdout = StringIO()
+    keys = iter(["/", "\b", "q", "u", "i", "t", "\r"])
+    monkeypatch.setitem(sys.modules, "msvcrt", SimpleNamespace(getwch=lambda: next(keys)))
+    monkeypatch.setattr(tui, "_should_use_console_reader", lambda stdin: True)
+
+    code = tui.run_chat_loop(config(), provider, stdin=StringIO(), stdout=stdout)
+
+    output = stdout.getvalue()
+    assert code == 0
+    assert provider.calls == []
+    assert "\r\033[2KYou > /\033[2mclear\033[0m" in output
+    assert "\b \b\r\033[2KYou > q" in output
 
 
 def test_windows_console_paste_slash_command_does_not_render_per_character(monkeypatch) -> None:

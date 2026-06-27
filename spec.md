@@ -1,126 +1,203 @@
-# Hook 自动化规则系统 Spec
-
-## 背景
-
-MonkeyCode 已具备 Agent Loop、权限系统、工具调用、上下文管理、MCP 工具和 Skill 技能包。随着能力增多，很多重复动作开始出现在固定生命周期节点上：
-
-- 会话开始时注入固定上下文或初始化状态。
-- 每轮对话开始或结束时执行格式化、检查或同步动作。
-- 消息进入或离开模型前需要追加提示、过滤内容或记录事件。
-- 工具执行前需要按参数做更细粒度的安全策略，工具执行后需要整理结果或发出通知。
-
-这些动作当前依赖人工盯着流程或写死在功能代码里，不利于扩展，也难以让用户按项目定制。Hook 自动化规则系统的目标是把“触发条件明确、动作固定”的重复工作声明成规则，让系统在合适的生命周期节点自动执行。
-
-## 目标
-
-- **G1**：支持用“事件 + 条件 + 动作”三要素声明一条 Hook 规则，事件和动作必填，条件可省略。
-- **G2**：覆盖会话级、轮次级、消息级、工具级和少量系统级生命周期事件。
-- **G3**：支持工具执行前拦截，拦截后不执行原工具，并把拒绝原因作为工具结果反馈给模型，使模型可以调整下一步。
-- **G4**：复用权限规则的匹配语义表达条件，包括精确匹配、反向匹配、正则匹配和 glob 匹配。
-- **G5**：条件逻辑组合只允许“全部满足”或“任一满足”二选一，避免混用造成不可预测结果。
-- **G6**：支持四类动作：执行 shell 命令、注入提示词、发送 HTTP 请求、启动子 Agent 占位动作。
-- **G7**：支持执行控制：只跑一次、后台异步、命令超时；拦截类事件禁止异步执行。
-- **G8**：Hook 规则从 YAML 声明式加载，启动时集中校验，错误规则可被定位和跳过。
-- **G9**：Hook 自身失败只记录日志，不中断 Agent 主流程；工具前拦截属于规则的预期结果，不视为 Hook 失败。
-
-## 功能需求
-
-### Hook 规则声明
-
-- **F1**：每条 Hook 规则必须包含 `event` 和 `action`；缺少任一字段时该规则校验失败。
-- **F2**：每条 Hook 规则可以包含 `if` 条件；未声明 `if` 时表示该事件触发时无条件执行动作。
-- **F3**：规则加载时必须集中校验字段完整性、事件名、条件结构、动作结构和执行控制配置。
-- **F4**：单条规则校验失败时必须报告具体原因并跳过该规则，不阻断其它合法规则加载。
-- **F5**：规则错误信息必须保留原始事件名、动作类型、匹配字段、路径、URL 或工具名等用户输入，便于排查。
-
-### 生命周期事件
-
-- **F6**：会话级事件至少覆盖会话开始、会话结束、会话恢复、会话清空。
-- **F7**：轮次级事件至少覆盖用户一轮输入开始、模型一轮回复完成、轮次发生错误。
-- **F8**：消息级事件至少覆盖用户消息进入、模型消息输出、系统提示构建前、系统提示构建后。
-- **F9**：工具级事件至少覆盖工具执行前、工具执行后、工具执行失败。
-- **F10**：系统级事件至少覆盖配置加载后、Hook 规则加载后、上下文压缩前、上下文压缩后。
-- **F11**：事件触发时，系统必须向 Hook 规则提供该事件可用的上下文，例如会话信息、轮次信息、消息内容、工具名、工具参数、工具结果、当前模式或工作区信息。
-
-### 条件表达式
-
-- **F12**：条件表达式必须能匹配事件上下文中的字段，例如事件名、工具名、工具参数、消息角色、消息文本、当前模式、工作区路径。
-- **F13**：条件匹配语义复用权限规则能力：精确匹配、反向匹配、正则匹配、glob 匹配。
-- **F14**：条件组合只允许选择“全部满足”或“任一满足”；同一条规则中同时声明两种组合方式时，该规则校验失败。
-- **F15**：条件字段缺失时必须按“不匹配”处理，并记录可诊断信息，不得抛出未处理异常。
-- **F16**：条件表达式为空或省略时，事件触发即视为匹配成功。
-
-### 动作类型
-
-- **F17**：shell 命令动作执行一条声明式命令，记录退出码、stdout、stderr、耗时和是否超时。
-- **F18**：提示词注入动作向指定生命周期位置注入文本，使后续模型请求能够观察到该提示词。
-- **F19**：HTTP 请求动作按声明发送请求，记录请求目标、响应状态、响应摘要和失败原因。
-- **F20**：子 Agent 动作本阶段仅作为占位动作；触发时必须返回明确的“尚未接入真实运行”的可观测结果，不启动真实子 Agent。
-- **F21**：未知动作类型必须在规则加载校验阶段被拒绝，不能等到事件触发时才失败。
-
-### 工具执行前拦截
-
-- **F22**：工具执行前事件支持拦截结果；当匹配规则选择拦截时，原工具不得执行。
-- **F23**：拦截结果必须包含可读的拒绝原因，并作为该工具调用的工具结果回灌给模型。
-- **F24**：拦截后 Agent Loop 必须继续运行，模型能看到拒绝原因并选择调整参数、改用其它工具或向用户解释。
-- **F25**：工具执行前拦截可以基于工具名和工具参数做细粒度判断，例如拦截特定命令、路径、URL、参数值或 glob/regex 匹配结果。
-
-### 执行控制
-
-- **F26**：规则可以声明“只跑一次”；在当前运行生命周期内首次匹配后执行，后续再次匹配时跳过。
-- **F27**：本阶段“只跑一次”标记不要求跨进程、跨重启或跨会话持久化。
-- **F28**：规则可以声明后台异步执行；异步动作不得阻塞 Agent 主流程。
-- **F29**：拦截类事件不允许后台异步执行；如果拦截规则声明异步，该规则必须校验失败。
-- **F30**：shell 命令动作必须支持命令超时；超时后记录失败结果并继续 Agent 主流程。
-- **F31**：未声明超时时使用系统默认超时；非法超时值必须在规则加载时被拒绝。
-
-### 失败处理与日志
-
-- **F32**：Hook 动作执行失败时，系统必须记录事件、规则、动作类型和失败原因。
-- **F33**：Hook 动作失败不得中断会话、轮次、消息处理、工具执行后流程或系统主流程。
-- **F34**：工具执行前拦截属于规则成功执行；只有 Hook 动作自身异常才记录为 Hook 失败。
-- **F35**：日志必须足够支持排查，但不得泄露认证密钥、HTTP Authorization 明文或其它明显敏感值。
-
-## 非功能需求
-
-- **N1**：Hook 规则加载和校验发生在系统启动或显式重载时，合法规则进入运行时，非法规则被跳过并报告。
-- **N2**：没有配置 Hook 规则时，系统行为与未引入 Hook 系统前保持一致。
-- **N3**：Hook 匹配和执行的额外开销应与规则数量线性相关；常见少量规则不应明显拖慢每轮交互。
-- **N4**：后台异步 Hook 必须可观察其完成或失败日志，不能静默丢失错误。
-- **N5**：拦截类 Hook 必须同步完成，以保证工具是否执行的决策可预测。
-- **N6**：Hook 系统必须与现有权限系统共存；Hook 拦截不能绕过现有危险命令黑名单和路径沙箱。
-- **N7**：Hook 配置错误必须可诊断，不能表现为 Agent 无响应、工具消失或模型反复请求未知工具。
-- **N8**：Hook 注入提示词时必须避免重复无限追加同一内容，除非规则明确允许每次事件都注入。
-
-## 边界和不做的事
-
-- 本阶段不实现子 Agent 动作的真实运行，只保留占位动作和可观测结果。
-- 本阶段不做“只跑一次”标记的持久化；进程重启后允许重新执行。
-- 本阶段不实现 Hook 执行顺序的显式优先级；多条规则的执行顺序沿用系统定义的稳定顺序。
-- 本阶段不做图形化 Hook 管理界面。
-- 本阶段不做 Hook 市场、远程规则分发或版本锁定。
-- 本阶段不允许 Hook 绕过现有权限系统、危险命令拦截或工作区路径沙箱。
-- 本阶段不把 Hook 配置作为普通对话内容让模型自由改写；规则必须来自声明式 YAML 配置。
-- 本阶段不要求 HTTP 动作支持复杂认证流程、重试策略或流式响应处理。
-- 本阶段不保证后台异步动作在进程异常退出时一定完成。
-
-## 验收标准
-
-- **AC1**：给出一条只包含合法 `event` 和 `action` 的规则，系统加载成功；触发对应事件时动作执行。
-- **AC2**：给出缺少 `event` 或缺少 `action` 的规则，系统启动或重载时报告校验错误并跳过该规则。
-- **AC3**：给出省略 `if` 的规则，触发对应事件时无条件执行动作。
-- **AC4**：给出使用精确、反向、正则和 glob 匹配的条件规则，事件上下文满足条件时执行，不满足时不执行。
-- **AC5**：给出同时声明“全部满足”和“任一满足”的条件规则，系统报告校验错误并跳过该规则。
-- **AC6**：触发会话级、轮次级、消息级、工具级和系统级事件时，至少各有一条测试规则能观察到事件上下文并执行动作。
-- **AC7**：配置工具执行前拦截规则拦截特定工具参数后，原工具没有执行，模型收到包含拒绝原因的工具结果，Agent Loop 未中断。
-- **AC8**：配置工具执行前非拦截规则时，规则执行后原工具仍按正常流程执行。
-- **AC9**：配置 shell 命令动作后，触发事件时能观察到命令退出码、stdout、stderr 和耗时记录。
-- **AC10**：配置 shell 命令超时后，超时时记录超时结果，Agent 主流程继续。
-- **AC11**：配置提示词注入动作后，下一次模型请求能观察到被注入的提示词内容。
-- **AC12**：配置 HTTP 请求动作后，本地测试 HTTP 服务能收到请求，系统记录响应状态。
-- **AC13**：配置子 Agent 占位动作后，触发事件时返回“尚未接入真实运行”的可观测结果，不启动真实子 Agent。
-- **AC14**：配置“只跑一次”的规则后，同一运行生命周期内多次触发事件只执行一次；重启后的持久化不作为本阶段验收要求。
-- **AC15**：配置后台异步规则后，Agent 主流程不等待该动作完成；动作完成或失败可在日志中观察。
-- **AC16**：给拦截类事件配置后台异步，系统报告校验错误并跳过该规则。
-- **AC17**：Hook 动作自身失败时，系统记录失败原因，但当前对话、消息处理或工具流程继续运行。
-- **AC18**：没有 Hook 配置时，现有对话、工具调用、Plan Mode 和权限行为保持不变。
+# SubAgent 机制 Spec## 背景​
+​
+monkeyCode 目前是单 Agent 架构：所有任务在同一个对话上下文里执行。这导致两个问题：​
+​
+1. **上下文污染**：长任务后再做无关任务,前序中间结果(读过的文件、diff、错误回放)成为后续任务的噪声,token 飙升、响应质量下降​
+2. **无法并行**：没有把独立子任务分发出去并行执行的机制,主对话被长任务阻塞​
+​
+monkeycode 已经有「子 Agent 雏形」：​
+​
+- ch11 Skill fork 模式通过 `agent.with_allowed_tools` 创建受限子 Agent(`tui/skill_fork.py` 的 `run_sub_agent`),走 `sub_agent.run(...)` 跑完一轮​
+- `Conversation.from_messages` / `replace_messages` 已支持深拷贝消息列表​
+​
+但还缺：​
+- 没有统一的、可被主 Agent 主动调用的 **Agent 工具**——子 Agent 只能由 Skill fork 触发​
+- 没有 **角色定义文件** 加载机制(Agent 角色全部写死在 fork 闭包里)​
+- 没有 **后台任务管理**——所有子 Agent 当前都是阻塞前台模式​
+- 没有 **工具过滤多层防线**——子 Agent 理论上可以无限嵌套​
+- Skill fork 与未来 SubAgent 工具两套代码并存​
+​
+本章把上述能力补齐,让 monkeycode 从单 Agent 进化到可分发任务的主从架构。​
+​
+## 目标- **G1**:提供统一的 Agent 工具,主 Agent 通过 `subagent_type` 参数选择预定义角色或留空走 Fork 路径;工具列表对模型始终稳定(不因角色定义增减而变化)​
+- **G2**:子 Agent 拥有独立的运行时状态——**消息**、**权限账本**(独立 Engine 决策状态)、**文件读缓存**、**token 计数**;共享基础设施——LLM 客户端、Hook 引擎、文件系统、`tool.Registry`​
+- **G3**:支持两种创建模式:​
+- **定义式**:指定 `subagent_type`,从空白对话 + 预定义角色 prompt 启动​
+- **Fork 式**:不指定 `subagent_type`,克隆父对话历史并注入 Fork Boilerplate,借 prompt cache 降首次请求成本​
+- **G4**:角色定义为 Markdown + YAML frontmatter 文件;支持多来源加载,优先级:项目级 > 用户级 > 内置 > 插件;同名定义按 source 优先级覆盖,前者覆盖后者​
+- **G5**:子 Agent 以 **RunToCompletion** 模式执行——任务直接注入对话,模型不再调工具即结束,返回最后一条 assistant 文本作为结果​
+- **G6**:子 Agent 在工具调用时遇到权限判定,按 **三层升级链** 处理:① 父对话已批准账本 → ② 角色 frontmatter 的 `permission_mode` 兜底 → ③ 仍无法决定时升级到主 TUI 询问用户(子 Agent 暂停、用户响应、子继续)​
+- **G7**:支持后台任务:三种进入方式——① 显式 `run_in_background:true`、② 前台超时 120 秒自动切后台、③ ESC 手动切后台;Fork 路径无条件后台;Fork Boilerplate 注入到子 Agent 首条消息约束其行为​
+- **G8**:后台任务跑完通过 `<task-notification>` 自动注入主对话(主 Agent 下次 turn 即看到);主 Agent 可通过 `TaskList`/`TaskGet`/`TaskStop` 工具主动查询和操控,可通过 `SendMessage` 给已跑完的、仍存活的后台 Agent 续派任务​
+- **G9**:工具过滤多层防线阻断子 Agent 无限嵌套——全局禁止列表(子 Agent 永远不能用 Agent 工具)、后台白名单(后台 Agent 只能用基础读写网络工具)、定义层 `tools`/`disallowed_tools` 业务约束​
+- **G10**:复用 SubAgent 底座统一 Skill fork 路径——`tui/skill_fork.py` 的 `run_sub_agent` 改为调用 SubAgent 公共启动函数,两条路径走同一段 agent 构造逻辑​
+- **G11**:内置 3 个角色——`general-purpose`(全工具)、`Explore`(只读探索,haiku)、`Plan`(只读规划);插件级保留接口占位但本期不实现真插件加载,加载顺序里插件来源恒为空​
+​
+## 功能需求### Agent 工具- **F1**:新建 `Agent` 工具,参数(JSON Schema):​
+- `prompt`(string,必填):交给子 Agent 的任务指令​
+- `description`(string,必填):一句话描述任务,供 UI 展示​
+- `subagent_type`(string,可选):指定预定义角色名,留空时走 Fork 路径​
+- `model`(string,可选):模型覆盖,取值 `haiku` / `sonnet` / `opus` / `inherit`;留空沿用 Agent 定义的 model​
+- `run_in_background`(bool,可选):true 时强制后台启动;Fork 路径忽略此字段(无条件后台)​
+- `name`(string,可选):给本次启动的子 Agent 命名,供 SendMessage 用;同名后启动的覆盖前面的弱引用​
+- **F2**:Agent 工具的 `execute`:​
+- subagent_type 非空:`catalog.resolve(name)` 取定义;不存在则返回结构化错误「未知 subagent_type: X」​
+- subagent_type 为空:走 Fork 路径,从 `catalog` 取「fork 默认基础定义」(prompt body=Fork Boilerplate)​
+- 按 `run_in_background` 与 Fork 强制规则,选择 inline 跑(阻塞返回 final_text)或 background 跑(返回 `{task_id, status:"async_launched"}`)​
+- **F3**:Agent 工具被全局禁止列表 `ALL_AGENT_DISALLOWED_TOOLS` 标记——任何子 Agent 都看不到 Agent 工具,从根源上断绝嵌套​
+​
+### Agent 定义文件- **F4**:Agent 定义文件是 Markdown,以 `---` frontmatter 块开头、紧跟正文(子 Agent 系统提示);frontmatter YAML 字段:​
+- `name`(必填):角色名,小写字母 / 数字 / 连字符,长度 1-32​
+- `description`(必填):一句话描述,用于 Agent 工具的 `subagent_type` 文档与 UI 列表​
+- `tools`(可选,list[str]):工具白名单​
+- `disallowedTools`(可选,list[str]):工具黑名单​
+- `model`(可选):`haiku` / `sonnet` / `opus` / `inherit`,缺省 `inherit`​
+- `maxTurns`(可选,int):最大迭代轮数,缺省继承全局 `max_iterations=25`​
+- `permissionMode`(可选):`default` / `acceptEdits` / `plan` / `bypassPermissions` / `dontAsk`,缺省 `default`;`dontAsk` 是子 Agent 专属——自动批准所有规则未命中的工具​
+- `background`(可选,bool):缺省 false;true 时 Agent 工具忽略 `run_in_background` 参数、强制后台​
+- **F5**:Catalog 三层加载(本期插件级恒为空),顺序:​
+1. 项目级:`<root>/.monkeycode/agents/*.md`​
+2. 用户级:`~/.monkeycode/agents/*.md`​
+3. 内置级:随包发布的 `monkeycode/subagent/builtin/*.md`(通过 `importlib.resources` 读取)​
+- **F6**:同名定义按 source 优先级覆盖——项目级 > 用户级 > 内置级;`resolve(name)` 返回优先级最高的版本​
+- **F7**:Catalog 启动期加载,加载失败的单个文件(frontmatter 不合法、name 重名以外的字段错)走 stderr 警告并跳过,不阻断启动​
+- **F8**:本章不引入插件加载器——`SourcePlugin` 常量保留供未来扩展;加载顺序里第四层恒为空列表
+### 子 Agent 运行时- **F9**:扩展 `agent.Agent` 增加 `async def run_to_completion(self, conv, task) -> str` 方法:​
+- 把 `task` 作为 user 消息追加到 conv​
+- 进入 ReAct 循环,max_turns 由 `Agent.max_turns` 决定(子 Agent 用 frontmatter,主 Agent 不变=25)​
+- 模型不再调工具时结束循环,取末尾 assistant 文本返回​
+- 触达 max_turns 时返回最后一条 assistant 文本 + 抛 `MaxTurnsReached` 错误​
+- 同一段循环代码与主对话 `run` 共用,不重复实现​
+- **F10**:新增 Agent 构造选项(通过 `Agent.__init__` 关键字参数 / `dataclass` 字段):​
+- `system_prompt: str`:子 Agent 启动时把 text 作为 system prompt 注入(覆盖默认 monkeycode 主 Agent 系统提示)​
+- `provider: Provider`:让子 Agent 用与父不同的 provider(model 覆盖时切换)​
+- `max_turns: int`:限制本 Agent 的最大迭代轮数​
+- `permission_mode: PermissionMode`:子 Agent 启动模式​
+- `parent_engine: PermissionEngine`:子用父 Engine 做权限决策一级查找(本期所有 Agent 共享同一 Engine,但增加显式参数预留隔离扩展)​
+- **F11**:子 Agent 的运行时状态隔离——独立 `SessionRuntime`、独立 `Conversation`、独立 token 计数;但共享 `Provider`(除非 `provider` 覆盖)、`Registry`、`PermissionEngine`、`HookEngine`​
+​
+### 权限决策- **F12**:子 Agent 工具调用权限决策三层链(在 `_run_guarded` 内分支):​
+1. 父对话已批准账本——父 Engine 已经 `persist_local_allow` 过的精确规则匹配 → Allow​
+2. 子角色 `permission_mode` 兜底——`dontAsk` 模式直接放行所有 Allow/Ask 类规则未命中的;`acceptEdits` 放行写;`bypassPermissions` 全 Allow(黑名单/沙箱仍拦);其他模式仍走原 `mode_fallback`​
+3. 三层之外仍是 Ask——升级到主 TUI:子 Agent 暂停,主 TUI 弹审批框(标注 `[来自 SubAgent X]`),用户响应后子 Agent 继续;Outcome 沿用现有三选一(DenyOnce/AllowOnce/AllowForever)​
+- **F13**:升级到主 TUI 的通信机制——子 Agent 把 `ApprovalRequest` 推到自己的事件队列(`asyncio.Queue`),队列被 TaskManager / SkillFork host 转发到主 TUI 的 Approval 弹窗;主 TUI 响应后 Outcome 通过 `respond` `asyncio.Future` 回传​
+​
+### 后台任务管理- **F14**:新建 `task.Manager`,持有 `dict[str, BackgroundTask]`,提供 `launch(ctx, agent, task_text)`、`get(id)`、`list()`、`stop(id)`、`adopt_running(...)`、`subscribe_done() -> asyncio.Queue[str]`​
+- **F15**:`BackgroundTask` 字段:​
+- `id`(str,manager 生成)​
+- `name`(str,可选,F1 的 `name` 字段)​
+- `sub_agent`(Agent)​
+- `conv`(Conversation,子对话)​
+- `task`(str,初始任务)​
+- `status`(`running` / `completed` / `failed` / `cancelled`)​
+- `result`(str,跑完后填)​
+- `err`(BaseException | None)​
+- `start_time` / `end_time`​
+- `cancel`(`asyncio.Event` 或 `asyncio.Task.cancel`)​
+- `usage`(`TokenUsage`,token 计数)​
+- `tool_count`(int,工具调用次数计数器)​
+- `last_activity`(str,最近一次工具名)​
+- **F16**:`launch` 内部 `asyncio.create_task`:`sub_agent.run_to_completion(conv, task)` → status 终态 → 推 `task_id` 到 `done` 队列 → TUI 消费后注入 `<task-notification>`​
+- **F17**:三种进入后台的方式:​
+1. **显式**:Agent 工具 `run_in_background:true` → 直接调 `launch`,工具 result 立刻返回 `{task_id, status:"async_launched"}`​
+2. **超时自动**:Agent 工具默认前台 inline 跑,但前台 run 启动后开计时器(120 秒,常量 `AUTO_BACKGROUND_MS`),超时则:​
+- 取消前台事件消费协程​
+- 调 `manager.adopt_running(agent, conv, task_handle, cancel_event, events, partial)` 接管事件流继续后台跑​
+- Agent 工具 result 改返回 `{task_id, status:"timed_out_to_background"}`​
+3. **ESC 手动切**:用户在前台子 Agent 跑动期间按 ESC → TUI 调 `manager.adopt_running(...)`,与超时路径走同一逻辑​
+- **F18**:Fork 路径 `run_in_background` 字段被强制视为 true(代码内 override)​
+- **F19**:后台任务完成时,Manager 把 `task_id` push 到 `done` 队列;TUI 在主事件循环消费,把如下文本作为 system reminder 拼到主对话下一次 reminder 区(不打断当前对话):​
+```​
+<task-notification>​
+Task X (name="Y"): completed​
+Result: <最终文本>​
+</task-notification>​
+```​
+​### 后台任务工具- **F20**:新增 4 个内置工具:​
+- `TaskList`:无参,返回当前 manager 中所有非 Terminated 任务的简要列表(id、name、status、tool_count、last_activity)​
+- `TaskGet`:`{task_id}`,返回指定任务的完整状态(含 result / err)​
+- `TaskStop`:`{task_id}`,调 `manager.stop` 触发取消;返回 `{status:"cancellation_requested"}`​
+- `SendMessage`:`{name, message}`,按 name 找到仍存活的后台 Agent(status=completed,conv 仍在内存),把 message 作为新 user 消息追加到 conv 并重新 `launch` 一轮跑动;找不到 / 已 cancelled 返回错误​
+- **F21**:本期不实现 `TaskCreate`(主要给 Hook 用,Hook 暂未需要 SubAgent action);保留 manager API,Hook subagent stub 也可暂未对接​
+​
+### Fork 路径- **F22**:`build_forked_messages(parent_conv)` 做三件事:​
+1. 深拷贝 parent_conv 的全部消息​
+2. 把末尾 assistant 中未完成的 `tool_use`(无对应 ToolResult)包装为 placeholder ToolResult,使消息格式合法​
+3. 在末尾追加 user 消息,内容 = Fork Boilerplate + 任务文本​
+- **F23**:Fork Boilerplate 是一段 `<fork_boilerplate>` 包裹的指令,核心约束:​
+- 不能再 Fork(再 Fork 会被 QuerySource 拦截 / Boilerplate 标记扫描兜底)​
+- 不要对话 / 提问 / 请求确认​
+- 直接使用工具​
+- 严格限制在分配的任务范围内​
+- 最终报告以 `Scope:` 开头,500 字以内​
+- **F24**:Fork 子 Agent 嵌套阻断三道闸:​
+1. **工具列表层**:Fork 子 Agent 的工具列表保留 Agent 工具(继承自父),但调用 Agent 工具时​
+2. **QuerySource 检测**:Agent 工具入口检测 caller 来源(检查父链),若 caller 是 Fork 路径产生,直接 `is_error=True` 返回「Fork 子 Agent 不能再启动 Agent」​
+3. **Boilerplate 标记扫描**:对话历史里如果含 `<fork_boilerplate>` 标记(QuerySource 失效兜底),也认定是 Fork 嵌套​
+- **F25**:定义式子 Agent 不走 Boilerplate(从空白启动);嵌套阻断靠 `ALL_AGENT_DISALLOWED_TOOLS` 全局禁止 Agent 工具​
+​
+### 工具过滤多层防线- **F26**:全局禁止列表 `ALL_AGENT_DISALLOWED_TOOLS = ["Agent"]`(本期范围最小,后续可加 AskUserQuestion / TaskStop);所有子 Agent 启动时从工具列表中剔除这些​
+- **F27**:自定义 Agent 额外限制 `CUSTOM_AGENT_DISALLOWED_TOOLS`:本期为空,接口预留(用于将来用户自定义 Agent 一律不可访问某些核心工具)​
+- **F28**:后台 Agent 白名单 `ASYNC_AGENT_ALLOWED_TOOLS`,只列基础工具:​
+`read_file, write_file, edit_file, glob, grep, bash, load_skill, install_skill`​
+以及所有 MCP / Skill 工具。Fork/run_in_background 任意一种成立的子 Agent 工具集再叠加此白名单交集。​
+- **F29**:Agent 定义层 `tools`(白名单)与 `disallowed_tools`(黑名单)组合应用——白名单先确定范围,黑名单再排除​
+- **F30**:工具过滤合并执行顺序(在 Agent 工具的 `execute` 内,子 Agent 构造时):​
+1. 起点 = registry 的全部工具​
+2. 去掉 `ALL_AGENT_DISALLOWED_TOOLS`​
+3. 如果是后台 → 取交集 `ASYNC_AGENT_ALLOWED_TOOLS`​
+4. 应用定义的 `disallowed_tools` 黑名单​
+5. 应用定义的 `tools` 白名单(空白名单 = 不再收窄)​
+6. 注入到子 Agent 的 `Agent(allowed_tools=allowed)`​
+- **F31**:工具列表对模型稳定——以上过滤只发生在子 Agent 构造时,主 Agent 看到的工具列表不变​
+​
+### 内置角色与 Skill fork 改造- **F32**:内置 3 个角色文件,随包发布:​
+- `general-purpose.md`:无 disallowedTools,用 `inherit` 模型,maxTurns=30,permissionMode=default​
+- `explore.md`:disallowedTools=[write_file, edit_file],model=haiku,maxTurns=30,permissionMode=default​
+- `plan.md`:disallowedTools=[Agent, write_file, edit_file],maxTurns=15,permissionMode=plan(plan 是已有的权限模式)​
+- **F33**:Skill fork 改造——`tui/skill_fork.py` 的 `run_sub_agent` 改为:​
+1. 构造一个临时 `subagent.Definition`(name="skill-fork-<skillname>",disallowed_tools=skill.allowed_tools 反推 / 等同 skill 自身的 allowed_tools),将其当 Fork 路径走​
+2. 复用 `agent.run_to_completion` 与 SubAgent 的工具过滤、消息装填路径​
+3. 返回 `final_text` 行为不变(`host.append_assistant_message` 仍由 Executor 调)​
+​
+## 非功能需求- **N1**:工具列表稳定——主 Agent 看到的工具集不因 `.monkeycode/agents/` 增减或 Agent 工具被调用而变化(防止 prompt cache 抖动)​
+- **N2**:Fork 路径首次请求命中 prompt cache——`build_forked_messages` 拼接的消息列表与父对话末尾完全一致,系统提示一致​
+- **N3**:子 Agent 崩溃不影响主程序——`manager.launch` 的协程包 `try/except BaseException`,任何异常转 `status=failed` + 错误信息回灌​
+- **N4**:启动期 fail-fast——内置定义解析失败立刻 raise(代码 bug),用户/项目级定义文件解析失败仅 stderr 警告并跳过​
+- **N5**:与现有 ch11 Skill 系统、ch12 Hook 系统、ch08 权限系统、ch04 主 Agent loop 协同,不破坏既有测试​
+- **N6**:配置 `enable_subagent_background`(bool,默认 true)关闭后,Agent 工具的 `run_in_background:true` / 超时切后台 / ESC 切后台全部失效,所有 SubAgent 强制前台同步;Fork 路径在此模式下报错「后台禁用,无法 Fork」​
+- **N7**:`<task-notification>` 注入主对话不消耗主 Agent 的工具调用配额,不出现在用户视窗(只对模型可见)​
+​
+## 不做的事​
+​
+- Worktree 文件隔离(独立章节)​
+- 多 Agent 团队编排(CrewAI / AutoGen 平等协作风格)​
+- 后台任务跨会话持久化——主程序退出后任务全部丢失​
+- 真正的插件系统(`SourcePlugin` 占位)​
+- 子 Agent 输出 schema 强制结构化(返回纯文本即可)​
+- Verification Agent 内置开关(`enable_verification_agent` 不实现)​
+- `TaskCreate` 工具(本期仅 List/Get/Stop/SendMessage)​
+- 跨 SubAgent token 用量汇总到 /status(只在 Manager 内部记录)​
+​
+## 验收标准- **AC1**:Agent 工具注册成功,主 Agent 的工具列表里 schema 一致;子 Agent 看不到 Agent 工具​
+- **AC2**:`Agent` 工具调用 `{prompt:"...",subagent_type:"Explore"}` 时,主 Agent 看到的 tool_result 是 Explore 子 Agent 的最后一条 assistant 文本​
+- **AC3**:`Agent` 工具调用 `{prompt:"...",subagent_type:"non-existent"}` 时,主 Agent 看到的 tool_result 是结构化错误「未知 subagent_type」​
+- **AC4**:`Agent` 工具调用不传 subagent_type 时,子 Agent 收到的首条 user 消息以 `<fork_boilerplate>` 起头,且消息列表前缀与父对话一致(可由测试断言)​
+- **AC5**:Fork 子 Agent 的工具列表里仍有 Agent 工具(F22 设计),但调用 Agent 工具会被 QuerySource 拦截,tool_result 含「Fork 子 Agent 不能再启动 Agent」​
+- **AC6**:定义式子 Agent 的工具列表里没有 Agent 工具(被 `ALL_AGENT_DISALLOWED_TOOLS` 剔除)​
+- **AC7**:子 Agent 角色 frontmatter 写 `permissionMode: dontAsk`,bash 等需要 Ask 的工具直接放行,无审批弹窗​
+- **AC8**:子 Agent 角色 frontmatter 不写 dontAsk,bash 工具触发审批,弹窗带 `[来自 SubAgent X]` 标识​
+- **AC9**:`run_in_background:true` 时 tool_result 立即返回 `{task_id, status:"async_launched"}`,主 Agent 不阻塞​
+- **AC10**:前台子 Agent 跑超过 120 秒,自动切后台,主 Agent 看到 tool_result 含 `status:"timed_out_to_background"`​
+- **AC11**:前台子 Agent 跑动期间用户按 ESC,切到后台,TUI 继续接收主 Agent 输入​
+- **AC12**:后台子 Agent 跑完,主 Agent 下次 run 的 reminder 区出现 `<task-notification>` 块,含 Result​
+- **AC13**:`TaskList` 工具返回当前后台任务列表,字段含 id/name/status/tool_count​
+- **AC14**:`TaskGet({task_id})` 返回 Result;`TaskStop({task_id})` 触发取消,任务 status 变 cancelled​
+- **AC15**:`SendMessage({name,message})` 让一个仍存活的后台 Agent 接到新任务并重新跑动,跑完结果作为新 `<task-notification>` 注入主对话​
+- **AC16**:项目级 `.monkeycode/agents/explore.md` 覆盖内置 `explore`,`resolve("explore")` 返回项目级版本​
+- **AC17**:Skill fork 模式调用走 SubAgent 底座——`tui/skill_fork.py` 的 `run_sub_agent` 内部只是装饰参数后调 `subagent.launch_fork(...)`(或同等公共函数)​
+- **AC18**:N6 配置开关 `enable_subagent_background:false` 时,Fork 路径调用 Agent 工具返回结构化错误​
+- **AC19**:`<fork_boilerplate>` 出现在对话历史里 + Agent 工具被调用 → 拦截(QuerySource 失效兜底)​
+- **AC20**:子 Agent 异常 → status=failed,主 Agent 收到 `<task-notification>` 含错误描述,主程序不崩​
+- **AC21**:全新项目级自定义 Agent(`.monkeycode/agents/<name>.md`)被 Catalog 加载;`subagent_type=<name>` 调用时,frontmatter 的 disallowedTools / permissionMode / maxTurns / SystemPrompt 全部生效——子 Agent 看不到黑名单工具、按指定 mode 决策、不超 turns、按 SystemPrompt 行事​
+- **AC22**:Agent 定义 frontmatter 的非法字段(unknown model / unknown permissionMode)在加载时 stderr 警告并 fallback 到默认值(model→inherit, mode→default),monkeycode 不阻断启动,该 Agent 仍可被 resolve 与调用

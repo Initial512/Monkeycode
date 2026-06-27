@@ -109,7 +109,10 @@ def _load_builtin_into(catalog: Catalog) -> None:
             copy_builtin_skill_dir(entry, target)
             catalog.register(parse_skill_dir(target, SkillSource.BUILTIN))
         except Exception as exc:
-            print(f"builtin skill {entry.name}: {exc}, skipped", file=sys.stderr)
+            try:
+                catalog.register(parse_skill_dir(entry, SkillSource.BUILTIN))
+            except Exception:
+                print(f"builtin skill {entry.name}: {exc}, skipped", file=sys.stderr)
 
 
 def _cache_dir() -> Path:

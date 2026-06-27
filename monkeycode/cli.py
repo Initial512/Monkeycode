@@ -11,6 +11,9 @@ from monkeycode.hooks.engine import HookEngine
 from monkeycode.mcp import McpToolManager, load_mcp_config
 from monkeycode.permissions import PermissionMode
 from monkeycode.providers.factory import create_provider
+from monkeycode.agent_tool import AgentTool
+from monkeycode.subagent import load_catalog as load_subagent_catalog
+from monkeycode.task import Manager, SendMessageTool, TaskGetTool, TaskListTool, TaskStopTool
 from monkeycode.tools import create_default_executor, create_default_registry
 from monkeycode.tui import run_chat_loop
 
@@ -77,6 +80,21 @@ def main(argv: list[str] | None = None) -> int:
         config = load_config(resolve_config_path(args.config))
         provider = create_provider(config)
         registry = create_default_registry()
+        subagent_catalog = load_subagent_catalog(workspace_root)
+        task_mgr = Manager()
+        for tool in [
+            TaskListTool(task_mgr),
+            TaskGetTool(task_mgr),
+            TaskStopTool(task_mgr),
+            SendMessageTool(task_mgr),
+        ]:
+            registry.register(tool)
+        agent_tool = AgentTool(
+            subagent_catalog,
+            task_mgr,
+            bg_enabled=config.effective_enable_subagent_background(),
+        )
+        registry.register(agent_tool)
         mcp_manager = McpToolManager(load_mcp_config(workspace_root), workspace_root)
         mcp_manager.register_tools(registry)
         tool_executor = create_default_executor(
@@ -121,6 +139,9 @@ def main(argv: list[str] | None = None) -> int:
             resume_session_id=args.resume_session,
             enable_local_state=True,
             hook_engine=hook_engine,
+            task_mgr=task_mgr,
+            subagent_catalog=subagent_catalog,
+            agent_tool=agent_tool,
         )
     finally:
         if tool_executor is not None:

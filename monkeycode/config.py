@@ -44,6 +44,7 @@ class AppConfig:
     api_key: SecretValue
     options: dict[str, Any] = field(default_factory=dict)
     context: ContextConfig = field(default_factory=ContextConfig)
+    enable_subagent_background: bool | None = None
 
     def __repr__(self) -> str:
         return (
@@ -53,10 +54,16 @@ class AppConfig:
             f"base_url={self.base_url!r}, "
             "api_key=***, "
             f"options={self.options!r}, "
-            f"context={self.context!r})"
+            f"context={self.context!r}, "
+            f"enable_subagent_background={self.enable_subagent_background!r})"
         )
 
     __str__ = __repr__
+
+    def effective_enable_subagent_background(self) -> bool:
+        if self.enable_subagent_background is None:
+            return True
+        return self.enable_subagent_background
 
 
 def load_config(path: str | Path) -> AppConfig:
@@ -90,6 +97,9 @@ def load_config(path: str | Path) -> AppConfig:
     if not isinstance(options, dict):
         raise ConfigError("options must be a YAML mapping when provided")
     context = _parse_context_config(raw.get("context", {}))
+    enable_subagent_background = raw.get("enableSubAgentBackground")
+    if enable_subagent_background is not None and not isinstance(enable_subagent_background, bool):
+        raise ConfigError("enableSubAgentBackground must be a boolean")
 
     return AppConfig(
         protocol=protocol,
@@ -98,6 +108,7 @@ def load_config(path: str | Path) -> AppConfig:
         api_key=SecretValue(str(raw["api_key"]).strip()),
         options=dict(options),
         context=context,
+        enable_subagent_background=enable_subagent_background,
     )
 
 

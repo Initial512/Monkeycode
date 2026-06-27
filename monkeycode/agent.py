@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import time
 import json
 import re
 from collections.abc import Iterator
@@ -52,6 +53,7 @@ class AgentRunner:
         active_skills: ActiveSkills | None = None,
         allowed_tool_names: list[str] | None = None,
         hook_engine: HookEngine | None = None,
+        system_prompt: str | None = None,
     ) -> None:
         self.provider = provider
         self.tool_executor = tool_executor
@@ -76,6 +78,8 @@ class AgentRunner:
         self.active_skills = active_skills
         self.allowed_tool_names = allowed_tool_names
         self.hook_engine = hook_engine
+        self.system_prompt = system_prompt
+        self.current_messages = []
         self._last_instruction_bundle = InstructionBundle(content="")
         self._memory_futures = []
 
@@ -89,20 +93,24 @@ class AgentRunner:
         turn_index: int = 0,
     ) -> Iterator[AgentEvent]:
         token = cancel_token or CancellationToken()
+        turn_start_time = time.monotonic()
         effective_turn_index = turn_index
         if effective_turn_index == 0:
             self._turn_counter += 1
             effective_turn_index = self._turn_counter
-        session.add_user_message(user_input)
-        if self.session_archive is not None:
+        if user_input:
+            session.add_user_message(user_input)
+        self.current_messages = session.messages
+        if self.session_archive is not None and user_input:
             self.session_archive.append_user_message(user_input)
-        self._dispatch_hook(
-            "message.user_received",
-            mode=mode,
-            turn_index=effective_turn_index,
-            iteration=0,
-            message={"role": "user", "text": user_input},
-        )
+        if user_input:
+            self._dispatch_hook(
+                "message.user_received",
+                mode=mode,
+                turn_index=effective_turn_index,
+                iteration=0,
+                message={"role": "user", "text": user_input},
+            )
         self._dispatch_hook(
             "turn.started",
             mode=mode,
@@ -131,6 +139,7 @@ class AgentRunner:
             )
 
             tools = self._tool_definitions(mode)
+            self.current_messages = session.messages
             prompt_payload = self._prompt_payload(
                 mode=mode,
                 turn_index=effective_turn_index,
@@ -233,6 +242,7 @@ class AgentRunner:
                         text=assistant_text,
                     )
                 session.add_assistant_message(assistant_text)
+                self.current_messages = session.messages
                 if self.session_archive is not None:
                     self.session_archive.append_assistant_message(assistant_text)
                 self._dispatch_hook(
@@ -255,6 +265,7 @@ class AgentRunner:
                     turn_index=effective_turn_index,
                     iteration=iteration,
                     stop_reason="model_done",
+                    metadata={"elapsed_ms": int((time.monotonic() - turn_start_time) * 1000)},
                 )
                 return
 
@@ -284,6 +295,7 @@ class AgentRunner:
                 content=response.assistant_text,
                 provider_payload=provider_payload,
             )
+            self.current_messages = session.messages
             if self.session_archive is not None:
                 self.session_archive.append_assistant_tool_calls(
                     tool_calls,
@@ -307,6 +319,7 @@ class AgentRunner:
             for tool_call, result in scheduler.results:
                 content = json.dumps(result.to_dict(), ensure_ascii=False)
                 session.add_tool_result(tool_call.id, content)
+                self.current_messages = session.messages
                 if self.session_archive is not None:
                     self.session_archive.append_tool_result(tool_call.id, content)
 
@@ -357,6 +370,29 @@ class AgentRunner:
             stop_reason="max_iterations",
             progress="max iterations reached",
         )
+
+    def run_to_completion(
+        self,
+        user_input: str,
+        session: ChatSession,
+        *,
+        mode: AgentMode = AgentMode.EXECUTE,
+        cancel_event=None,
+        on_event=None,
+    ) -> str:
+        """运行到模型完成并返回最后一条 assistant 文本。"""
+        token = CancellationToken()
+        for event in self.run_turn(user_input, session, mode=mode, cancel_token=token):
+            if cancel_event is not None and cancel_event.is_set():
+                token.cancel()
+            if on_event is not None:
+                on_event(event)
+            if event.type == "error":
+                raise MonkeyCodeError(event.error_message or event.error_type or "agent error")
+        for message in reversed(session.messages):
+            if message.role == "assistant" and isinstance(message.content, str):
+                return message.content
+        return ""
 
     def _stream_provider(
         self,
@@ -470,6 +506,8 @@ class AgentRunner:
 
     def _optional_prompt_modules(self) -> list[PromptModule]:
         modules: list[PromptModule] = []
+        if self.system_prompt and self.system_prompt.strip():
+            modules.append(PromptModule("subagent_system_prompt", 6, self.system_prompt.strip()))
         self._last_instruction_bundle = load_project_instructions(
             self.workspace_root,
             self.user_home,
