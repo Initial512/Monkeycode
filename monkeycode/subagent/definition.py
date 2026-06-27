@@ -43,6 +43,7 @@ class Definition:
     permission_mode: PermissionMode = PermissionMode.DEFAULT
     dont_ask: bool = False
     background: bool = False
+    isolation: str = "none"
     system_prompt: str = ""
     file_path: str | Path = ""
     source: Source = Source.BUILTIN

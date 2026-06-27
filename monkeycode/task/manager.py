@@ -37,6 +37,9 @@ class BackgroundTask:
     last_activity: str = ""
     handle: threading.Thread | None = None
     cancel_event: threading.Event = field(default_factory=threading.Event)
+    workspace_path: str = ""
+    branch: str = ""
+    cleanup: str = ""
 
 
 class TaskBusy(RuntimeError):
@@ -127,6 +130,10 @@ class Manager:
                 bt.status = Status.FAILED
                 bt.err = exc
         finally:
+            bt.workspace_path = str(getattr(bt.runner, "workspace_path", "") or "")
+            bt.branch = str(getattr(bt.runner, "branch", "") or "")
+            cleanup = getattr(bt.runner, "cleanup", None)
+            bt.cleanup = cleanup.summary() if cleanup is not None else ""
             bt.end_time = time.monotonic()
             self._notify_done(bt.id)
 

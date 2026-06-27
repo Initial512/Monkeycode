@@ -37,6 +37,17 @@ class ContextConfig:
 
 
 @dataclass(frozen=True)
+class WorktreeConfig:
+    enabled: bool = True
+    root: str = ".monkeycode/worktrees"
+    ttl_hours: int = 24
+    copy_paths: tuple[str, ...] = ()
+    link_dirs: tuple[str, ...] = ()
+    include_ignored: tuple[str, ...] = ()
+    hooks_path: str | None = None
+
+
+@dataclass(frozen=True)
 class AppConfig:
     protocol: Literal["anthropic", "openai"] | str
     model: str
@@ -44,6 +55,7 @@ class AppConfig:
     api_key: SecretValue
     options: dict[str, Any] = field(default_factory=dict)
     context: ContextConfig = field(default_factory=ContextConfig)
+    worktree: WorktreeConfig = field(default_factory=WorktreeConfig)
     enable_subagent_background: bool | None = None
 
     def __repr__(self) -> str:
@@ -55,6 +67,7 @@ class AppConfig:
             "api_key=***, "
             f"options={self.options!r}, "
             f"context={self.context!r}, "
+            f"worktree={self.worktree!r}, "
             f"enable_subagent_background={self.enable_subagent_background!r})"
         )
 
@@ -97,6 +110,7 @@ def load_config(path: str | Path) -> AppConfig:
     if not isinstance(options, dict):
         raise ConfigError("options must be a YAML mapping when provided")
     context = _parse_context_config(raw.get("context", {}))
+    worktree = _parse_worktree_config(raw.get("worktree", {}))
     enable_subagent_background = raw.get("enableSubAgentBackground")
     if enable_subagent_background is not None and not isinstance(enable_subagent_background, bool):
         raise ConfigError("enableSubAgentBackground must be a boolean")
@@ -108,6 +122,7 @@ def load_config(path: str | Path) -> AppConfig:
         api_key=SecretValue(str(raw["api_key"]).strip()),
         options=dict(options),
         context=context,
+        worktree=worktree,
         enable_subagent_background=enable_subagent_background,
     )
 
@@ -166,3 +181,43 @@ def _parse_context_config(raw: Any) -> ContextConfig:
         )
 
     return ContextConfig(**values)
+
+
+def _parse_worktree_config(raw: Any) -> WorktreeConfig:
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ConfigError("worktree must be a YAML mapping")
+    defaults = WorktreeConfig()
+    enabled = raw.get("enabled", defaults.enabled)
+    root = raw.get("root", defaults.root)
+    ttl_hours = raw.get("ttl_hours", defaults.ttl_hours)
+    hooks_path = raw.get("hooks_path", defaults.hooks_path)
+    if not isinstance(enabled, bool):
+        raise ConfigError("worktree.enabled must be a boolean")
+    if not isinstance(root, str) or not root.strip():
+        raise ConfigError("worktree.root must be a non-empty relative path")
+    if Path(root).is_absolute() or ".." in Path(root).parts or ":" in root:
+        raise ConfigError("worktree.root must stay inside the repository")
+    if not isinstance(ttl_hours, int) or isinstance(ttl_hours, bool) or ttl_hours <= 0:
+        raise ConfigError("worktree.ttl_hours must be a positive integer")
+    if hooks_path is not None and (not isinstance(hooks_path, str) or not hooks_path.strip()):
+        raise ConfigError("worktree.hooks_path must be null or a non-empty relative path")
+
+    def paths(key: str) -> tuple[str, ...]:
+        value = raw.get(key, [])
+        if value is None:
+            return ()
+        if not isinstance(value, list) or not all(isinstance(item, str) and item for item in value):
+            raise ConfigError(f"worktree.{key} must be a list of non-empty strings")
+        return tuple(value)
+
+    return WorktreeConfig(
+        enabled=enabled,
+        root=root.strip(),
+        ttl_hours=ttl_hours,
+        copy_paths=paths("copy_paths"),
+        link_dirs=paths("link_dirs"),
+        include_ignored=paths("include_ignored"),
+        hooks_path=hooks_path.strip() if hooks_path else None,
+    )

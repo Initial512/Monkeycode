@@ -108,6 +108,52 @@ api_key: sk-secret-value
     assert load_config(path).effective_enable_subagent_background() is True
 
 
+def test_loads_worktree_config(tmp_path: Path) -> None:
+    path = write_config(
+        tmp_path,
+        """
+protocol: openai
+model: gpt-test
+base_url: https://example.test/v1
+api_key: sk-secret-value
+worktree:
+  enabled: true
+  root: .monkeycode/worktrees
+  ttl_hours: 48
+  copy_paths: [local.cfg]
+  link_dirs: [node_modules]
+  include_ignored: ["runtime/*.json"]
+  hooks_path: .githooks
+""",
+    )
+
+    config = load_config(path).worktree
+
+    assert config.ttl_hours == 48
+    assert config.copy_paths == ("local.cfg",)
+    assert config.link_dirs == ("node_modules",)
+    assert config.include_ignored == ("runtime/*.json",)
+    assert config.hooks_path == ".githooks"
+
+
+@pytest.mark.parametrize("root", ["../outside", "C:/outside", "C:relative"])
+def test_rejects_unsafe_worktree_config_root(tmp_path: Path, root: str) -> None:
+    path = write_config(
+        tmp_path,
+        f"""
+protocol: openai
+model: gpt-test
+base_url: https://example.test/v1
+api_key: sk-secret-value
+worktree:
+  root: {root}
+""",
+    )
+
+    with pytest.raises(ConfigError, match="worktree.root"):
+        load_config(path)
+
+
 def test_rejects_invalid_context_config(tmp_path: Path) -> None:
     path = write_config(
         tmp_path,

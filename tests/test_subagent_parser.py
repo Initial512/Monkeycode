@@ -69,6 +69,37 @@ def test_parse_definition_ignores_zero_width_spaces() -> None:
     assert definition.system_prompt == "body\n"
 
 
+def test_parse_definition_accepts_worktree_isolation() -> None:
+    definition = parse_definition(
+        "---\n"
+        "name: isolated\n"
+        "description: isolated agent\n"
+        "isolation: worktree\n"
+        "---\n"
+        "body\n",
+        "isolated.md",
+        Source.PROJECT,
+    )
+
+    assert definition.isolation == "worktree"
+
+
+def test_parse_definition_invalid_isolation_falls_back(capsys) -> None:
+    definition = parse_definition(
+        "---\n"
+        "name: isolated\n"
+        "description: isolated agent\n"
+        "isolation: container\n"
+        "---\n"
+        "body\n",
+        "isolated.md",
+        Source.PROJECT,
+    )
+
+    assert definition.isolation == "none"
+    assert "unknown isolation" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize(
     "body,match",
     [

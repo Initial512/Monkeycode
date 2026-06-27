@@ -3,19 +3,24 @@ from __future__ import annotations
 import contextvars
 from dataclasses import replace
 from pathlib import Path
+import secrets
 from typing import Any
 
 from monkeycode.agent import AgentRunner
 from monkeycode.agent_fork import build_forked_messages, is_fork_context
 from monkeycode.events import AgentConfig
-from monkeycode.permissions import PermissionManager, PermissionMode
+from monkeycode.hooks.engine import HookEngine
+from monkeycode.memory import MemoryStore
+from monkeycode.permissions import PermissionManager, PermissionMode, PermissionRuleStore
 from monkeycode.providers.factory import create_provider
 from monkeycode.session import ChatSession
+from monkeycode.skills.catalog import Catalog as SkillCatalog
 from monkeycode.subagent.catalog import Catalog
 from monkeycode.task.manager import Manager
 from monkeycode.tools.base import ToolContext, ToolPolicy, ToolResult
 from monkeycode.tools.executor import ToolExecutor
 from monkeycode.tools.filter import FilterParams, apply_agent_tool_filter
+from monkeycode.worktree import WorktreeManager, validate_worktree_name
 
 AUTO_BACKGROUND_SECONDS = 120
 _SUB_AGENT_CONTEXT: contextvars.ContextVar[bool] = contextvars.ContextVar("sub_agent_context", default=False)
@@ -35,11 +40,13 @@ class AgentTool:
         *,
         parent: AgentRunner | None = None,
         bg_enabled: bool = True,
+        worktree_manager: WorktreeManager | None = None,
     ) -> None:
         self.catalog = catalog
         self.task_mgr = task_mgr
         self.parent = parent
         self.bg_enabled = bg_enabled
+        self.worktree_manager = worktree_manager
 
     @property
     def description(self) -> str:
@@ -107,15 +114,40 @@ class AgentTool:
         else:
             prompt_for_run = prompt
 
-        requested_model = str(arguments.get("model") or definition.model or "inherit").strip()
-        runner = self._build_runner(
-            definition,
-            context.workspace_root,
-            background=background,
-            model=requested_model,
-        )
-        guarded_runner = _SubAgentRunner(runner)
         task_name = str(arguments.get("name") or arguments.get("description") or definition.name)
+        lease = None
+        workspace_root = context.workspace_root
+        if definition.isolation == "worktree":
+            if self.worktree_manager is None:
+                return _error("worktree_unavailable", "Worktree isolation is not configured")
+            requested_name = str(arguments.get("name") or "").strip()
+            try:
+                worktree_name = (
+                    validate_worktree_name(requested_name)
+                    if requested_name
+                    else validate_worktree_name(
+                        f"{definition.name.lower()}/{secrets.token_hex(4)}"
+                    )
+                )
+                lease = self.worktree_manager.acquire(worktree_name)
+                workspace_root = lease.path
+            except Exception as exc:
+                return _error("worktree_create_failed", str(exc))
+
+        requested_model = str(arguments.get("model") or definition.model or "inherit").strip()
+        try:
+            runner = self._build_runner(
+                definition,
+                workspace_root,
+                background=background,
+                model=requested_model,
+                worktree_lease=lease,
+            )
+        except Exception as exc:
+            if lease is not None:
+                lease.release()
+            return _error("subagent_build_failed", f"{exc.__class__.__name__}: {exc}")
+        guarded_runner = _SubAgentRunner(runner, lease=lease)
         if background:
             task_id = self.task_mgr.launch(guarded_runner, child_session, task_name, prompt_for_run)
             return ToolResult(self.name, True, output={"task_id": task_id, "status": "async_launched"})
@@ -136,6 +168,7 @@ class AgentTool:
         *,
         background: bool,
         model: str = "inherit",
+        worktree_lease=None,
     ) -> AgentRunner:
         parent_executor = self.parent.tool_executor
         all_names = parent_executor.registry.names()
@@ -149,9 +182,14 @@ class AgentTool:
             )
         )
         permission_mode = PermissionMode.ALLOW if definition.dont_ask else definition.permission_mode
+        rule_store = parent_executor.permission_manager.rule_store
+        if workspace_root.resolve() != parent_executor.context.workspace_root.resolve():
+            isolated_store = PermissionRuleStore.load(workspace_root)
+            isolated_store.session_rules = list(rule_store.session_rules)
+            rule_store = isolated_store
         pm = PermissionManager(
             mode=permission_mode,
-            rule_store=parent_executor.permission_manager.rule_store,
+            rule_store=rule_store,
             prompter=parent_executor.permission_manager.prompter,
         )
         child_executor = ToolExecutor(
@@ -168,7 +206,32 @@ class AgentTool:
             if parent_config is None:
                 raise ValueError("SubAgent model override requires a configurable provider")
             provider = create_provider(replace(parent_config, model=model))
-        return AgentRunner(
+        system_prompt = definition.system_prompt
+        memory_store = self.parent.memory_store
+        skill_catalog = self.parent.skill_catalog
+        if worktree_lease is not None:
+            isolation_prompt = "\n".join(
+                [
+                    "<worktree_isolation>",
+                    f"Main repository: {self.worktree_manager.repository_root}",
+                    f"Isolated worktree: {workspace_root.resolve()}",
+                    f"Branch: {worktree_lease.branch}",
+                    "All file and command operations must stay inside the isolated worktree.",
+                    "</worktree_isolation>",
+                ]
+            )
+            system_prompt = f"{system_prompt.rstrip()}\n\n{isolation_prompt}".strip()
+            memory_store = MemoryStore(workspace_root, self.parent.user_home)
+            skill_catalog = SkillCatalog.load(workspace_root)
+        hook_engine = self.parent.hook_engine
+        isolated_hook_engine = None
+        if worktree_lease is not None and hook_engine is not None:
+            isolated_hook_engine = HookEngine(
+                hook_engine.config,
+                tool_executor=child_executor,
+            )
+            hook_engine = isolated_hook_engine
+        runner = AgentRunner(
             provider,
             tool_executor=child_executor,
             config=AgentConfig(
@@ -177,24 +240,43 @@ class AgentTool:
                 max_output_chars=child_executor.context.max_output_chars,
             ),
             context_config=self.parent.context_manager.config,
-            skill_catalog=self.parent.skill_catalog,
+            skill_catalog=skill_catalog,
             active_skills=None,
             allowed_tool_names=allowed,
-            hook_engine=self.parent.hook_engine,
-            system_prompt=definition.system_prompt,
+            hook_engine=hook_engine,
+            system_prompt=system_prompt,
+            memory_store=memory_store,
+            user_home=self.parent.user_home,
         )
+        runner._isolated_hook_engine = isolated_hook_engine
+        return runner
 
 
 class _SubAgentRunner:
-    def __init__(self, runner: AgentRunner) -> None:
+    def __init__(self, runner: AgentRunner, *, lease=None) -> None:
         self.runner = runner
+        self.lease = lease
+        self.workspace_path = str(lease.path) if lease is not None else ""
+        self.branch = lease.branch if lease is not None else ""
+        self.cleanup = None
 
     def run_to_completion(self, *args, **kwargs) -> str:
         token = _SUB_AGENT_CONTEXT.set(True)
         try:
-            return self.runner.run_to_completion(*args, **kwargs)
+            text = self.runner.run_to_completion(*args, **kwargs)
+        except BaseException:
+            if self.lease is not None:
+                self.cleanup = self.lease.release()
+            raise
         finally:
             _SUB_AGENT_CONTEXT.reset(token)
+            hook_engine = getattr(self.runner, "_isolated_hook_engine", None)
+            if hook_engine is not None:
+                hook_engine.close()
+        if self.lease is not None:
+            self.cleanup = self.lease.release()
+            text = f"{text}\n\n<worktree-cleanup>{self.cleanup.summary()}</worktree-cleanup>"
+        return text
 
 
 def _error(error_type: str, message: str) -> ToolResult:

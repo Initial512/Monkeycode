@@ -113,8 +113,22 @@ class McpTool:
         )
 
     def execute(self, arguments: dict[str, Any], context: ToolContext) -> ToolResult:
+        session = self.session
+        isolated_session: McpSession | None = None
         try:
-            result = self.session.call_tool(self.remote_tool.name, arguments)
+            session_root = getattr(session, "workspace_root", None)
+            if (
+                session_root is not None
+                and Path(session_root).resolve() != context.workspace_root.resolve()
+            ):
+                isolated_session = McpSession(
+                    session.config,
+                    workspace_root=context.workspace_root,
+                    timeout_seconds=session.timeout_seconds,
+                )
+                isolated_session.initialize()
+                session = isolated_session
+            result = session.call_tool(self.remote_tool.name, arguments)
         except JsonRpcError as exc:
             return ToolResult(
                 tool_name=self.name,
@@ -139,6 +153,12 @@ class McpTool:
                 error_message=f"{exc.__class__.__name__}: {exc}",
                 metadata=_metadata(self.server_name, self.remote_tool.name),
             )
+        finally:
+            if isolated_session is not None:
+                try:
+                    isolated_session.close()
+                except Exception:
+                    pass
 
         success = not bool(result.get("isError"))
         output = _tool_output(result)

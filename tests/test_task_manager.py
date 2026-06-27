@@ -22,6 +22,17 @@ class MockRunner:
         return self.result
 
 
+class CleanupRunner(MockRunner):
+    workspace_path = "C:/repo/.monkeycode/worktrees/worker"
+    branch = "monkeycode/worktree/worker"
+
+    class Cleanup:
+        def summary(self):
+            return "Worktree retained: dirty"
+
+    cleanup = Cleanup()
+
+
 def test_launch_completes() -> None:
     manager = Manager()
     task_id = manager.launch(MockRunner("ok"), ChatSession(), "worker", "hi")
@@ -39,6 +50,17 @@ def test_launch_failure() -> None:
     manager.subscribe_done().get(timeout=2)
     assert manager.get(task_id).status == Status.FAILED
     assert "boom" in str(manager.get(task_id).err)
+
+
+def test_launch_records_worktree_details() -> None:
+    manager = Manager()
+    task_id = manager.launch(CleanupRunner("ok"), ChatSession(), "worker", "hi")
+
+    manager.subscribe_done().get(timeout=2)
+    task = manager.get(task_id)
+    assert task.workspace_path.endswith("worktrees/worker")
+    assert task.branch == "monkeycode/worktree/worker"
+    assert task.cleanup == "Worktree retained: dirty"
 
 
 def test_stop() -> None:

@@ -103,6 +103,9 @@ def _detail(task: BackgroundTask) -> dict[str, Any]:
             "end_time": task.end_time,
             "result": task.result,
             "error": str(task.err) if task.err else "",
+            "workspace_path": task.workspace_path,
+            "branch": task.branch,
+            "cleanup": task.cleanup,
         }
     )
     json.dumps(data, ensure_ascii=False)

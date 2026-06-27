@@ -20,6 +20,33 @@ python -m pip install -e ".[dev]"
 - `base_url`: API 地址
 - `api_key`: 认证密钥
 
+### SubAgent Worktree 隔离
+
+需要独立工作目录的角色可在定义 frontmatter 中声明：
+
+```yaml
+---
+name: Implementer
+description: 在独立分支中实现任务
+isolation: worktree
+---
+```
+
+MonkeyCode 会从当前 `HEAD` 创建 `.monkeycode/worktrees/<任务名>` 和临时分支，把子 Agent 的文件、命令、hooks、MCP、项目指令、上下文与记忆绑定到该绝对目录。退出时，干净且无未推送提交的目录会自动清理；脏修改或未推送提交会保留并在结果中说明原因。
+
+Worktree 环境初始化只执行配置中明确列出的规则，默认不会复制 `.env`：
+
+```yaml
+worktree:
+  enabled: true
+  root: ".monkeycode/worktrees"
+  ttl_hours: 24
+  copy_paths: [".env.local"]
+  link_dirs: ["node_modules"]
+  include_ignored: ["generated/runtime.json"]
+  hooks_path: ".githooks"
+```
+
 ## 启动
 
 ```powershell

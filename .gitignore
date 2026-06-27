@@ -7,5 +7,7 @@ __pycache__/
 .monkeycode/memory/
 .monkeycode/permissions.local.yaml
 .monkeycode/sessions/
+.monkeycode/worktrees/
+.monkeycode/worktree-state/
 config.yaml
 configs/config.yaml

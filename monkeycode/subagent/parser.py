@@ -64,6 +64,14 @@ def parse_definition(data: bytes | str, file_path: str, source: Source) -> Defin
                 file=sys.stderr,
             )
 
+    isolation = str(fm.get("isolation") or "none").strip()
+    if isolation not in {"none", "worktree"}:
+        print(
+            f'agent {name}: unknown isolation "{isolation}", defaulting to none',
+            file=sys.stderr,
+        )
+        isolation = "none"
+
     return Definition(
         name=name,
         description=description,
@@ -74,6 +82,7 @@ def parse_definition(data: bytes | str, file_path: str, source: Source) -> Defin
         permission_mode=permission_mode,
         dont_ask=dont_ask,
         background=bool(fm.get("background") or False),
+        isolation=isolation,
         system_prompt=body,
         file_path=file_path,
         source=source,

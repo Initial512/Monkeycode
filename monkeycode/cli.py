@@ -16,6 +16,7 @@ from monkeycode.subagent import load_catalog as load_subagent_catalog
 from monkeycode.task import Manager, SendMessageTool, TaskGetTool, TaskListTool, TaskStopTool
 from monkeycode.tools import create_default_executor, create_default_registry
 from monkeycode.tui import run_chat_loop
+from monkeycode.worktree import WorktreeCleaner, WorktreeManager
 
 PERMISSION_MODE_ALIASES = {
     "default": PermissionMode.DEFAULT.value,
@@ -74,6 +75,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     tool_executor = None
     hook_engine = None
+    worktree_cleaner = None
 
     try:
         workspace_root = Path.cwd()
@@ -82,6 +84,9 @@ def main(argv: list[str] | None = None) -> int:
         registry = create_default_registry()
         subagent_catalog = load_subagent_catalog(workspace_root)
         task_mgr = Manager()
+        worktree_manager = WorktreeManager(workspace_root, config.worktree)
+        worktree_cleaner = WorktreeCleaner(worktree_manager)
+        worktree_cleaner.start()
         for tool in [
             TaskListTool(task_mgr),
             TaskGetTool(task_mgr),
@@ -93,6 +98,7 @@ def main(argv: list[str] | None = None) -> int:
             subagent_catalog,
             task_mgr,
             bg_enabled=config.effective_enable_subagent_background(),
+            worktree_manager=worktree_manager,
         )
         registry.register(agent_tool)
         mcp_manager = McpToolManager(load_mcp_config(workspace_root), workspace_root)
@@ -104,6 +110,7 @@ def main(argv: list[str] | None = None) -> int:
             load_permission_rules=True,
         )
         tool_executor.add_close_callback(mcp_manager.close)
+        tool_executor.add_close_callback(worktree_cleaner.stop)
         hook_config = load_hook_config(workspace_root)
         for issue in hook_config.issues:
             print(f"Hook config warning: {issue.format()}", file=sys.stderr)
@@ -127,6 +134,10 @@ def main(argv: list[str] | None = None) -> int:
         )
         tool_executor.add_close_callback(hook_engine.close)
     except MonkeyCodeError as exc:
+        if tool_executor is not None:
+            tool_executor.close()
+        elif worktree_cleaner is not None:
+            worktree_cleaner.stop()
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
@@ -146,3 +157,5 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         if tool_executor is not None:
             tool_executor.close()
+        elif worktree_cleaner is not None:
+            worktree_cleaner.stop()

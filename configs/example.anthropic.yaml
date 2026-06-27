@@ -19,3 +19,12 @@ context:
   single_tool_result_tokens: 6000
   turn_tool_results_tokens: 12000
   archive_dir: ".monkeycode/context"
+
+worktree:
+  enabled: true
+  root: ".monkeycode/worktrees"
+  ttl_hours: 24
+  copy_paths: []
+  link_dirs: []
+  include_ignored: []
+  hooks_path: null
