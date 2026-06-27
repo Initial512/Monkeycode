@@ -2,7 +2,9 @@ from pathlib import Path
 
 from monkeycode.agent import AgentRunner
 from monkeycode.agent_tool import AgentTool, _SUB_AGENT_CONTEXT
+from monkeycode.config import AppConfig, SecretValue
 from monkeycode.messages import StreamEvent
+from monkeycode.providers.openai import OpenAIProvider
 from monkeycode.session import ChatSession
 from monkeycode.subagent.catalog import Catalog
 from monkeycode.subagent.definition import Definition, Source
@@ -46,6 +48,14 @@ def test_agent_tool_missing_prompt(tmp_path: Path) -> None:
 
     assert result.success is False
     assert result.error_type == "missing_prompt"
+
+
+def test_agent_tool_definition_exposes_available_subagents(tmp_path: Path) -> None:
+    tool, _, _ = make_tool(tmp_path)
+
+    assert "Available subagents (1)" in tool.description
+    assert "tester: test agent" in tool.description
+    assert tool.parameters_schema["properties"]["subagent_type"]["enum"] == ["tester"]
 
 
 def test_agent_tool_unknown_subagent(tmp_path: Path) -> None:
@@ -92,3 +102,35 @@ def test_agent_tool_nested_blocked(tmp_path: Path) -> None:
 
     assert result.success is False
     assert result.error_type == "nested_agent_blocked"
+
+
+def test_build_runner_uses_definition_model(tmp_path: Path) -> None:
+    tool, _, parent = make_tool(tmp_path)
+    parent.provider = OpenAIProvider(
+        AppConfig(
+            protocol="openai",
+            model="deepseek-v4-pro",
+            base_url="https://example.invalid",
+            api_key=SecretValue("test"),
+        )
+    )
+    definition = tool.catalog.resolve("tester")
+
+    runner = tool._build_runner(
+        definition,
+        tmp_path,
+        background=False,
+        model="deepseek-v4-flash",
+    )
+
+    assert runner.provider.config.model == "deepseek-v4-flash"
+    assert parent.provider.config.model == "deepseek-v4-pro"
+
+
+def test_build_runner_inherit_reuses_parent_provider(tmp_path: Path) -> None:
+    tool, _, parent = make_tool(tmp_path)
+    definition = tool.catalog.resolve("tester")
+
+    runner = tool._build_runner(definition, tmp_path, background=False)
+
+    assert runner.provider is parent.provider

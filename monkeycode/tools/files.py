@@ -10,7 +10,12 @@ from monkeycode.tools.workspace import WorkspaceError, WorkspaceGuard
 
 class ReadFileTool:
     name = "read_file"
-    description = "Read a text file inside the current workspace."
+    description = (
+        "Read the complete text of one known workspace file. "
+        "Use this when the exact path is already known and full context is needed. "
+        "Do not use it merely to discover files or collect matching lines; use find_files or "
+        "search_code for those tasks."
+    )
     policy = ToolPolicy(
         tool_name=name,
         category="read",

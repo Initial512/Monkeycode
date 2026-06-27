@@ -11,8 +11,8 @@ from monkeycode.permissions import PermissionMode
 from monkeycode.subagent.definition import Definition, Source
 
 UTF8_BOM = b"\xef\xbb\xbf"
+ZERO_WIDTH_SPACE = "\u200b"
 AGENT_NAME_REGEX = re.compile(r"^[A-Za-z][A-Za-z0-9\-_]{0,31}$")
-VALID_MODELS = {"", "inherit", "haiku", "sonnet", "opus"}
 
 
 def parse_frontmatter_and_body(data: bytes | str) -> tuple[dict[str, Any], str]:
@@ -22,6 +22,7 @@ def parse_frontmatter_and_body(data: bytes | str) -> tuple[dict[str, Any], str]:
         text = data.decode("utf-8")
     else:
         text = data.lstrip("\ufeff")
+    text = text.replace(ZERO_WIDTH_SPACE, "")
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
     if not normalized.startswith("---\n"):
         raise ValueError("agent definition must start with YAML frontmatter")
@@ -48,12 +49,6 @@ def parse_definition(data: bytes | str, file_path: str, source: Source) -> Defin
         raise ValueError(f"agent {name}: description is required")
 
     model = str(fm.get("model") or "inherit").strip()
-    if model not in VALID_MODELS:
-        print(
-            f'agent {name}: unknown model "{model}", defaulting to inherit',
-            file=sys.stderr,
-        )
-        model = "inherit"
     if not model:
         model = "inherit"
 

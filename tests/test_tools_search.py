@@ -51,3 +51,10 @@ def test_search_code_finds_text_regex_and_path_pattern(tmp_path: Path) -> None:
     assert text.output["matches"][0]["path"] == "src/a.py"
     assert regex.success is True
     assert regex.output["count"] == 1
+
+
+def test_search_tool_descriptions_explain_selection_boundaries() -> None:
+    assert "file or directory name" in FindFilesTool.description
+    assert "Do not use it to search file contents" in FindFilesTool.description
+    assert "Use one call" in SearchCodeTool.description
+    assert "Do not call find_files first" in SearchCodeTool.description

@@ -14,6 +14,9 @@ from monkeycode.skills.active import ActiveSkills
 from monkeycode.skills.catalog import Catalog
 from monkeycode.skills.types import Skill, SkillMeta, SkillSource
 from monkeycode.tools import create_default_executor
+from monkeycode.tools.base import ToolContext, ToolPolicy, ToolResult
+from monkeycode.tools.executor import ToolExecutor
+from monkeycode.tools.registry import ToolRegistry
 
 
 class ScriptedProvider:
@@ -101,6 +104,69 @@ def test_agent_runner_runs_tool_then_continues(tmp_path: Path) -> None:
     assert provider.calls[1][0][-2].provider_payload == {"reasoning_content": "Need file."}
     assert any(event.type == "tool_result" for event in events)
     assert events[-1].stop_reason == "model_done"
+
+
+def test_agent_runner_reuses_duplicate_search_across_iterations(tmp_path: Path) -> None:
+    class CountingSearch:
+        name = "search_code"
+        description = "Search."
+        parameters_schema = {
+            "type": "object",
+            "properties": {"query": {"type": "string"}},
+            "required": ["query"],
+        }
+        policy = ToolPolicy(
+            tool_name=name,
+            category="read",
+            allowed_in_plan_mode=True,
+            can_run_parallel=True,
+            has_side_effects=False,
+        )
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def execute(self, arguments, context: ToolContext) -> ToolResult:
+            self.calls += 1
+            return ToolResult(
+                tool_name=self.name,
+                success=True,
+                output={"matches": [{"path": "agent.md", "line": 1, "text": "name: Explore"}]},
+            )
+
+    provider = ScriptedProvider(
+        [
+            [
+                StreamEvent(
+                    type="tool_call",
+                    tool_call=tool_call("search_code", {"query": "name:"}, "call_1"),
+                ),
+                StreamEvent(type="done"),
+            ],
+            [
+                StreamEvent(
+                    type="tool_call",
+                    tool_call=tool_call("search_code", {"query": "name:"}, "call_2"),
+                ),
+                StreamEvent(type="done"),
+            ],
+            [StreamEvent(type="text_delta", text="Explore"), StreamEvent(type="done")],
+        ]
+    )
+    search = CountingSearch()
+    registry = ToolRegistry()
+    registry.register(search)
+    executor = ToolExecutor(registry, workspace_root=tmp_path)
+    session = ChatSession()
+    runner = AgentRunner(provider, tool_executor=executor)
+
+    events = list(runner.run_turn("有哪些 Agent", session))
+
+    assert search.calls == 1
+    duplicate_payload = json.loads(provider.calls[2][0][-1].content)
+    assert duplicate_payload["metadata"]["deduplicated"] is True
+    assert duplicate_payload["metadata"]["original_tool_call_id"] == "call_1"
+    assert any(event.text == "Explore" for event in events)
 
 
 def test_agent_runner_archives_large_tool_result_before_next_provider_call(tmp_path: Path) -> None:

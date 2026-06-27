@@ -192,6 +192,8 @@ def test_tui_stops_repeating_tool_loop_at_iteration_limit(tmp_path) -> None:
 
     assert provider.calls == 10
     output = stdout.getvalue()
+    assert output.count("[tool] read_file running") == 1
+    assert output.count("[tool] read_file done") == 1
     assert "single-tool stage stops here" not in output
     assert "README.md" in output
     assert "MonkeyCode" in output

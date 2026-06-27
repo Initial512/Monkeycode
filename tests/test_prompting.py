@@ -87,6 +87,23 @@ def test_tool_description_enforces_editing_rules() -> None:
     assert "exactly once" in enhanced.description
 
 
+def test_default_prompt_explains_inspection_tool_selection() -> None:
+    rendered = PromptBuilder().build(
+        PromptContext.from_runtime(
+            workspace_root=".",
+            mode=AgentMode.EXECUTE,
+            turn_index=1,
+            iteration=1,
+        )
+    )
+
+    prompt = rendered.stable_system_text
+    assert "find_files only for path discovery" in prompt
+    assert "search_code for known text or symbols" in prompt
+    assert "read_file only when a known file needs full context" in prompt
+    assert "fewest calls needed" in prompt
+
+
 def test_render_skills_catalog_empty_and_non_empty() -> None:
     assert render_skills_catalog([]) == ""
 

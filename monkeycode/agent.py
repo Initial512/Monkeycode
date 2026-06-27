@@ -25,7 +25,7 @@ from monkeycode.skills.adapter import active_to_prompt_entries, catalog_to_promp
 from monkeycode.skills.active import ActiveSkills
 from monkeycode.skills.catalog import Catalog
 from monkeycode.streaming import StreamCollector
-from monkeycode.tool_scheduler import ToolScheduler
+from monkeycode.tool_scheduler import ToolRoutingState, ToolScheduler
 from monkeycode.tools.base import ToolResult
 from monkeycode.tools.executor import ToolExecutor
 
@@ -120,6 +120,7 @@ class AgentRunner:
         )
         unknown_tool_streak = 0
         last_tool_results: list[tuple[ToolCall, ToolResult]] = []
+        routing_state = ToolRoutingState()
 
         for iteration in range(1, self.config.max_iterations + 1):
             if token.cancelled:
@@ -303,7 +304,12 @@ class AgentRunner:
                     provider_payload=provider_payload,
                 )
 
-            scheduler = ToolScheduler(self.tool_executor, self.config, self.hook_engine)
+            scheduler = ToolScheduler(
+                self.tool_executor,
+                self.config,
+                self.hook_engine,
+                routing_state,
+            )
             for event in scheduler.run_tool_calls(
                 tool_calls,
                 mode=mode,

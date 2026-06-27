@@ -46,6 +46,11 @@ def test_read_file_rejects_directory(tmp_path: Path) -> None:
     assert result.error_type == "is_directory"
 
 
+def test_read_file_description_explains_selection_boundary() -> None:
+    assert "exact path is already known" in ReadFileTool.description
+    assert "Do not use it merely to discover files" in ReadFileTool.description
+
+
 def test_edit_file_replaces_only_unique_match(tmp_path: Path) -> None:
     target = tmp_path / "a.txt"
     target.write_text("one two three", encoding="utf-8")

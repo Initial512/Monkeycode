@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextvars
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -8,6 +9,7 @@ from monkeycode.agent import AgentRunner
 from monkeycode.agent_fork import build_forked_messages, is_fork_context
 from monkeycode.events import AgentConfig
 from monkeycode.permissions import PermissionManager, PermissionMode
+from monkeycode.providers.factory import create_provider
 from monkeycode.session import ChatSession
 from monkeycode.subagent.catalog import Catalog
 from monkeycode.task.manager import Manager
@@ -25,19 +27,6 @@ def is_sub_agent_context() -> bool:
 
 class AgentTool:
     name = "Agent"
-    description = "Launch a SubAgent. Use subagent_type for a named agent, or omit it to fork current context."
-    parameters_schema = {
-        "type": "object",
-        "properties": {
-            "prompt": {"type": "string"},
-            "description": {"type": "string"},
-            "subagent_type": {"type": "string"},
-            "model": {"type": "string"},
-            "run_in_background": {"type": "boolean"},
-            "name": {"type": "string"},
-        },
-        "required": ["prompt"],
-    }
 
     def __init__(
         self,
@@ -51,6 +40,38 @@ class AgentTool:
         self.task_mgr = task_mgr
         self.parent = parent
         self.bg_enabled = bg_enabled
+
+    @property
+    def description(self) -> str:
+        available = "; ".join(
+            f"{definition.name}: {definition.description}"
+            for definition in self.catalog.list()
+        )
+        return (
+            "Launch a SubAgent. Use subagent_type for a named agent, or omit it "
+            f"to fork current context. Available subagents ({len(self.catalog.list())}): "
+            f"{available or 'none'}."
+        )
+
+    @property
+    def parameters_schema(self) -> dict[str, Any]:
+        names = [definition.name for definition in self.catalog.list()]
+        return {
+            "type": "object",
+            "properties": {
+                "prompt": {"type": "string"},
+                "description": {"type": "string"},
+                "subagent_type": {
+                    "type": "string",
+                    "enum": names,
+                    "description": "Named SubAgent to launch. Omit to fork current context.",
+                },
+                "model": {"type": "string"},
+                "run_in_background": {"type": "boolean"},
+                "name": {"type": "string"},
+            },
+            "required": ["prompt"],
+        }
 
     @property
     def policy(self) -> ToolPolicy:
@@ -86,7 +107,13 @@ class AgentTool:
         else:
             prompt_for_run = prompt
 
-        runner = self._build_runner(definition, context.workspace_root, background=background)
+        requested_model = str(arguments.get("model") or definition.model or "inherit").strip()
+        runner = self._build_runner(
+            definition,
+            context.workspace_root,
+            background=background,
+            model=requested_model,
+        )
         guarded_runner = _SubAgentRunner(runner)
         task_name = str(arguments.get("name") or arguments.get("description") or definition.name)
         if background:
@@ -102,7 +129,14 @@ class AgentTool:
     def parent_session_messages(self):
         return getattr(self.parent, "current_messages", []) if self.parent is not None else []
 
-    def _build_runner(self, definition, workspace_root: Path, *, background: bool) -> AgentRunner:
+    def _build_runner(
+        self,
+        definition,
+        workspace_root: Path,
+        *,
+        background: bool,
+        model: str = "inherit",
+    ) -> AgentRunner:
         parent_executor = self.parent.tool_executor
         all_names = parent_executor.registry.names()
         allowed = apply_agent_tool_filter(
@@ -128,8 +162,14 @@ class AgentTool:
             permission_manager=pm,
         )
         max_iterations = definition.max_turns or self.parent.config.max_iterations
+        provider = self.parent.provider
+        if model and model != "inherit":
+            parent_config = getattr(provider, "config", None)
+            if parent_config is None:
+                raise ValueError("SubAgent model override requires a configurable provider")
+            provider = create_provider(replace(parent_config, model=model))
         return AgentRunner(
-            self.parent.provider,
+            provider,
             tool_executor=child_executor,
             config=AgentConfig(
                 max_iterations=max_iterations,

@@ -35,7 +35,7 @@ monkeycode --config path\to\config.yaml
 权限档位可通过启动参数切换：
 
 ```powershell
-python -m monkeycode --permission-mode "Default permissions"
+python -m monkeycode-permission-mode "Default permissions"
 python -m monkeycode --permission-mode "Auto-review"
 python -m monkeycode --permission-mode "Full access"
 ```

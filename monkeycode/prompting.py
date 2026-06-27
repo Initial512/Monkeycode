@@ -220,6 +220,10 @@ def default_prompt_modules() -> list[PromptModule]:
                 [
                     "Tool calls must use the provided JSON schema exactly.",
                     "Do not invent tool names or parameters.",
+                    "Choose the narrowest inspection tool and make the fewest calls needed.",
+                    "Use find_files only for path discovery by glob, search_code for known text or symbols, and read_file only when a known file needs full context.",
+                    "Do not repeat or overlap inspection calls when existing results already answer the question.",
+                    "Prefer one well-scoped search_code call over separate find_files and read_file calls when matching lines are sufficient.",
                     "Report tool results in concise user-facing language; do not dump internal JSON unless it is useful.",
                     "For exact text replacement, use the original text exactly once; if no unique match exists, report the failure and retry with better context.",
                 ]

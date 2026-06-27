@@ -19,3 +19,16 @@ MonkeyCode 是一个使用 Python 实现的终端 AI 编程助手，目标形态
 3. 观察 MonkeyCode 是否正确调用工具、生成回复。
 4. 对照 checklist.md 逐项验收。
 
+## Agent skills
+
+### Issue tracker
+
+Issues 和 PRD 使用仓库内的本地 Markdown，存放在 `.scratch/<feature>/`。详见 `docs/agents/issue-tracker.md`。
+
+### Triage labels
+
+Triage 使用中文状态词 `待评估`、`待补充`、`可交Agent`、`需人工`、`不处理`。详见 `docs/agents/triage-labels.md`。
+
+### Domain docs
+
+仓库采用 single-context 布局，领域说明位于根目录 `CONTEXT.md`，架构决策位于 `docs/adr/`；文件不存在时静默继续。详见 `docs/agents/domain.md`。

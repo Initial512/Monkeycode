@@ -32,7 +32,6 @@ async def handle_clear(ui) -> None:
         return
     ui.clear_and_new_session()
     ui.clear_active_skills()
-    ui.println("已清空当前会话，开启新 session")
 
 
 async def handle_cancel(ui) -> None:

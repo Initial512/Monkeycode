@@ -346,6 +346,8 @@ class LoopCommandUI:
         _dispatch_loop_hook(self.state, "session.cleared")
         _dispatch_loop_hook(self.state, "session.started")
         _clear_terminal_view(self.stdout)
+        _write_text(self.stdout, render_startup_banner(self.state.config))
+        self.stdout.flush()
 
     def list_catalog_skills(self) -> list[SkillSummary]:
         return _skill_summaries(self.state.catalog)
@@ -795,6 +797,8 @@ def _consume_event(event: AgentEvent, stdout: TextIO) -> None:
         stdout.flush()
         return
     if event.type == "tool_result" and event.tool_call and event.tool_result:
+        if event.tool_result.metadata.get("deduplicated"):
+            return
         status = "done" if event.tool_result.success else "failed"
         _write_status_line(stdout, f"[tool] {event.tool_call.name} {status}")
         if not event.tool_result.success and event.tool_result.error_message:

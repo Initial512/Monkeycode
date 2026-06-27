@@ -8,6 +8,7 @@ def test_agent_config_defaults_match_design() -> None:
     assert config.max_consecutive_unknown_tools == 2
     assert config.default_tool_timeout_seconds == 10.0
     assert config.max_parallel_tools == 4
+    assert config.soft_tool_budget == 6
     assert config.max_output_chars == 12000
 
 
@@ -33,4 +34,3 @@ def test_cancellation_token_can_be_set() -> None:
     assert token.cancelled is False
     token.cancel()
     assert token.cancelled is True
-

@@ -20,6 +20,7 @@ class AgentConfig:
     max_consecutive_unknown_tools: int = 2
     default_tool_timeout_seconds: float = 10.0
     max_parallel_tools: int = 4
+    soft_tool_budget: int = 6
     max_output_chars: int = 12000
 
 
@@ -50,4 +51,3 @@ class AgentEvent:
     error_type: str | None = None
     error_message: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
-

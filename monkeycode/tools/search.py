@@ -14,7 +14,11 @@ IGNORED_DIRS = {".git", ".pytest_cache", "__pycache__", "monkeycode.egg-info"}
 
 class FindFilesTool:
     name = "find_files"
-    description = "Find files in the current workspace by glob pattern."
+    description = (
+        "Find file paths in the current workspace by glob pattern. "
+        "Use this when the target is identified by file or directory name, such as **/*.py. "
+        "Do not use it to search file contents; use search_code when a text query is known."
+    )
     policy = ToolPolicy(
         tool_name=name,
         category="read",
@@ -50,7 +54,12 @@ class FindFilesTool:
 
 class SearchCodeTool:
     name = "search_code"
-    description = "Search text content in workspace files."
+    description = (
+        "Search text content in workspace files and return matching paths, line numbers, and lines. "
+        "Use one call with query and path_pattern when the text or symbol to find is known. "
+        "Do not call find_files first unless the location cannot be expressed with path_pattern. "
+        "Use read_file only after matches are found and surrounding context is required."
+    )
     policy = ToolPolicy(
         tool_name=name,
         category="read",

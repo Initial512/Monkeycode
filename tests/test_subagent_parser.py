@@ -41,15 +41,32 @@ def test_parse_definition_full_frontmatter() -> None:
     assert definition.system_prompt == "body text\n"
 
 
-def test_parse_definition_invalid_model_warns(capsys) -> None:
+def test_parse_definition_accepts_provider_model_id(capsys) -> None:
     definition = parse_definition(
-        b"---\nname: bad\ndescription: bad model\nmodel: gpt-4\n---\nbody\n",
-        "bad.md",
+        b"---\nname: deepseek\ndescription: provider model\nmodel: deepseek-v4-flash\n---\nbody\n",
+        "deepseek.md",
         Source.USER,
     )
 
-    assert definition.model == "inherit"
-    assert "unknown model" in capsys.readouterr().err
+    assert definition.model == "deepseek-v4-flash"
+    assert capsys.readouterr().err == ""
+
+
+def test_parse_definition_ignores_zero_width_spaces() -> None:
+    definition = parse_definition(
+        "---\u200b\r\n"
+        "name: pasted-agent\u200b\r\n"
+        "description: pasted from an editor\u200b\r\n"
+        "model: deepseek-v4-flash\u200b\r\n"
+        "---\u200b\r\n"
+        "body\u200b\r\n",
+        "pasted-agent.md",
+        Source.USER,
+    )
+
+    assert definition.name == "pasted-agent"
+    assert definition.model == "deepseek-v4-flash"
+    assert definition.system_prompt == "body\n"
 
 
 @pytest.mark.parametrize(

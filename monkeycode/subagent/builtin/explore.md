@@ -5,7 +5,7 @@ disallowedTools:
 - write_file
 - edit_file
 - run_command
-model: haiku
+model: deepseek-v4-flash
 maxTurns: 30
 ---
 

@@ -538,7 +538,12 @@ def test_clear_command_clears_active_skills() -> None:
 
     assert code == 0
     assert active.names() == []
-    assert tui.CLEAR_TERMINAL_VIEW in stdout.getvalue()
+    output = stdout.getvalue()
+    assert tui.CLEAR_TERMINAL_VIEW in output
+    after_clear = output.split(tui.CLEAR_TERMINAL_VIEW, 1)[1]
+    assert "MonkeyCode" in after_clear
+    assert "Welcome back!" in after_clear
+    assert "已清空当前会话" not in output
 
 
 def test_clear_starts_new_session_archive(tmp_path) -> None:
@@ -556,9 +561,11 @@ def test_clear_starts_new_session_archive(tmp_path) -> None:
 
     assert code == 0
     output = stdout.getvalue()
-    assert "已清空当前会话" in output
     assert tui.CLEAR_TERMINAL_VIEW in output
-    assert output.index(tui.CLEAR_TERMINAL_VIEW) < output.index("已清空当前会话")
+    after_clear = output.split(tui.CLEAR_TERMINAL_VIEW, 1)[1]
+    assert "MonkeyCode" in after_clear
+    assert "Welcome back!" in after_clear
+    assert "已清空当前会话" not in output
     sessions = list((tmp_path / ".monkeycode" / "sessions").glob("*.jsonl"))
     assert len(sessions) == 2
 

@@ -7,7 +7,7 @@ from monkeycode.subagent.embed import builtin_definitions
 
 def test_builtin_definitions() -> None:
     names = {definition.name for definition in builtin_definitions()}
-    assert names == {"general-purpose", "Explore", "Plan"}
+    assert names == {"general-purpose", "Explore", "Plan", "security-reviewer"}
 
 
 def test_catalog_layers_override(tmp_path: Path, monkeypatch) -> None:
