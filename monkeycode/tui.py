@@ -1071,16 +1071,13 @@ class PersistentTui:
             mode = self.mode_getter()
             mode_prefix = "PLAN · " if mode == AgentMode.PLAN else ""
             left = f"{mode_prefix}{permission} (shift+tab to cycle)"
-            right = self.config.model
-            if len(left) + len(right) + 1 > usable_columns:
+            if len(left) > usable_columns:
                 left = f"{mode_prefix}{permission}"
-            right = right[-max(0, usable_columns - len(left) - 1) :]
-            gap = max(1, usable_columns - len(left) - len(right))
             return FormattedText(
                 [
                     ("class:separator", "-" * usable_columns),
                     ("", "\n"),
-                    ("class:status", f"{left}{' ' * gap}{right}"),
+                    ("class:status", left[:usable_columns]),
                 ]
             )
 
@@ -1285,12 +1282,9 @@ def _read_prompt_toolkit_line(
         )
         mode_prefix = "PLAN · " if mode == AgentMode.PLAN else ""
         left = f"{mode_prefix}{permission} (shift+tab to cycle)"
-        right = model_name
-        if len(left) + len(right) + 1 > usable_columns:
+        if len(left) > usable_columns:
             left = f"{mode_prefix}{permission}"
-        right = right[-max(0, usable_columns - len(left) - 1) :]
-        gap = max(1, usable_columns - len(left) - len(right))
-        status = f"{left}{' ' * gap}{right}"
+        status = left[:usable_columns]
         return FormattedText(
             [
                 ("class:separator", "-" * usable_columns),
@@ -1873,14 +1867,9 @@ def _render_console_footer(
     mode_prefix = "PLAN · " if mode == AgentMode.PLAN else ""
     left_plain = f"{mode_prefix}{permission}"
     left = f"{left_plain} {DIM}(shift+tab to cycle){RESET}"
-    right = model_name
-    if _visible_len(left) + _visible_len(right) + 1 > columns:
+    if _visible_len(left) > columns:
         left = left_plain
-    right_width = max(0, columns - _visible_len(left) - 1)
-    if _visible_len(right) > right_width:
-        right = right[-right_width:] if right_width else ""
-    gap = max(1, columns - _visible_len(left) - _visible_len(right))
-    status = f"{left}{' ' * gap}{right}"
+    status = left
 
     _write_text(stdout, f"\033[1;{content_bottom}r")
     if state.terminal_lines:

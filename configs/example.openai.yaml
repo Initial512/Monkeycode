@@ -1,7 +1,7 @@
 protocol: openai
 model: gpt-4o-mini
 base_url: https://api.openai.com/v1
-api_key: sk-your-api-key
+api_key: ${MONKEYCODE_API_KEY}
 
 options:
   temperature: 0.7

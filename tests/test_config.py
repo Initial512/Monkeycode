@@ -42,6 +42,82 @@ options:
     assert config.context.archive_dir == ".monkeycode/context"
 
 
+def test_loads_api_key_from_environment(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("MONKEYCODE_API_KEY", "sk-from-environment")
+    path = write_config(
+        tmp_path,
+        """
+protocol: openai
+model: gpt-test
+base_url: https://example.test/v1
+api_key: ${MONKEYCODE_API_KEY}
+""",
+    )
+
+    config = load_config(path)
+
+    assert config.api_key.get_secret_value() == "sk-from-environment"
+    assert "sk-from-environment" not in str(config)
+
+
+def test_loads_api_key_from_dotenv_next_to_config(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("MONKEYCODE_API_KEY", raising=False)
+    (tmp_path / ".env").write_text(
+        "MONKEYCODE_API_KEY=sk-from-dotenv\n",
+        encoding="utf-8",
+    )
+    path = write_config(
+        tmp_path,
+        """
+protocol: openai
+model: gpt-test
+base_url: https://example.test/v1
+api_key: ${MONKEYCODE_API_KEY}
+""",
+    )
+
+    config = load_config(path)
+
+    assert config.api_key.get_secret_value() == "sk-from-dotenv"
+
+
+def test_environment_takes_precedence_over_dotenv(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("MONKEYCODE_API_KEY", "sk-from-environment")
+    (tmp_path / ".env").write_text(
+        "MONKEYCODE_API_KEY=sk-from-dotenv\n",
+        encoding="utf-8",
+    )
+    path = write_config(
+        tmp_path,
+        """
+protocol: openai
+model: gpt-test
+base_url: https://example.test/v1
+api_key: ${MONKEYCODE_API_KEY}
+""",
+    )
+
+    config = load_config(path)
+
+    assert config.api_key.get_secret_value() == "sk-from-environment"
+
+
+def test_rejects_missing_api_key_environment_variable(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("MONKEYCODE_MISSING_API_KEY", raising=False)
+    path = write_config(
+        tmp_path,
+        """
+protocol: openai
+model: gpt-test
+base_url: https://example.test/v1
+api_key: ${MONKEYCODE_MISSING_API_KEY}
+""",
+    )
+
+    with pytest.raises(ConfigError, match="MONKEYCODE_MISSING_API_KEY"):
+        load_config(path)
+
+
 def test_loads_context_config_overrides(tmp_path: Path) -> None:
     path = write_config(
         tmp_path,

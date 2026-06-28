@@ -758,7 +758,7 @@ def test_fixed_console_footer_renders_input_and_status_rows(monkeypatch, tmp_pat
     assert "\033[24;1H\033[2K" in output
     assert "Default permissions" in output
     assert "shift+tab to cycle" in output
-    assert "deepseek-v4-pro" in output
+    assert "deepseek-v4-pro" not in output
 
 
 def test_fixed_console_footer_expands_to_show_multiline_input(monkeypatch, tmp_path) -> None:
@@ -1066,8 +1066,8 @@ def test_prompt_toolkit_input_owns_placeholder_and_footer(monkeypatch) -> None:
     input_height = captured["input_window"].height
     assert (input_height.min, input_height.max, input_height.preferred) == (1, 1, 1)
     status = captured["toolbar"][-1][1]
-    assert len(status) == 79
-    assert status.endswith("deepseek-v4-pro")
+    assert status == "Tools disabled (shift+tab to cycle)"
+    assert "deepseek-v4-pro" not in status
     assert captured["session"].app.full_screen is True
     root = captured["session"].layout.container
     assert isinstance(root, tui.HSplit)

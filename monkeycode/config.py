@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -7,6 +9,9 @@ from typing import Any, Literal
 import yaml
 
 from monkeycode.errors import ConfigError, UnsupportedProtocolError
+
+
+ENV_VAR_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
 class SecretValue:
@@ -84,6 +89,8 @@ def load_config(path: str | Path) -> AppConfig:
     if not config_path.exists():
         raise ConfigError(f"config file not found: {config_path}")
 
+    _load_dotenv(config_path.parent / ".env")
+
     try:
         raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     except yaml.YAMLError as exc:
@@ -115,16 +122,61 @@ def load_config(path: str | Path) -> AppConfig:
     if enable_subagent_background is not None and not isinstance(enable_subagent_background, bool):
         raise ConfigError("enableSubAgentBackground must be a boolean")
 
+    api_key = _expand_api_key(str(raw["api_key"]).strip(), config_path)
+
     return AppConfig(
         protocol=protocol,
         model=str(raw["model"]).strip(),
         base_url=str(raw["base_url"]).strip().rstrip("/"),
-        api_key=SecretValue(str(raw["api_key"]).strip()),
+        api_key=SecretValue(api_key),
         options=dict(options),
         context=context,
         worktree=worktree,
         enable_subagent_background=enable_subagent_background,
     )
+
+
+def _load_dotenv(path: Path) -> None:
+    if not path.is_file():
+        return
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        raise ConfigError(f"failed to read dotenv file {path}: {exc}") from exc
+
+    for line_number, raw_line in enumerate(lines, start=1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        if "=" not in line:
+            raise ConfigError(f"invalid dotenv entry at {path}:{line_number}")
+        name, value = line.split("=", 1)
+        name = name.strip()
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+            raise ConfigError(f"invalid dotenv variable name at {path}:{line_number}")
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+            value = value[1:-1]
+        if value:
+            os.environ.setdefault(name, value)
+
+
+def _expand_api_key(value: str, config_path: Path) -> str:
+    def replace(match: re.Match[str]) -> str:
+        name = match.group(1)
+        resolved = os.environ.get(name)
+        if resolved is None:
+            raise ConfigError(
+                f"missing environment variable {name!r} referenced by config {config_path}"
+            )
+        return resolved
+
+    expanded = ENV_VAR_PATTERN.sub(replace, value).strip()
+    if not expanded:
+        raise ConfigError("api_key must resolve to a non-empty value")
+    return expanded
 
 
 def _parse_context_config(raw: Any) -> ContextConfig:

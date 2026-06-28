@@ -1,7 +1,7 @@
 protocol: anthropic
 model: claude-sonnet-4-5
 base_url: https://api.anthropic.com
-api_key: sk-ant-your-api-key
+api_key: ${MONKEYCODE_API_KEY}
 
 options:
   max_tokens: 2048
