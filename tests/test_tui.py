@@ -5,6 +5,11 @@ import sys
 from types import SimpleNamespace
 
 import monkeycode.tui as tui
+from prompt_toolkit.completion import CompleteEvent
+from prompt_toolkit.buffer import Buffer
+from prompt_toolkit.document import Document
+from prompt_toolkit.input.defaults import create_pipe_input
+from prompt_toolkit.output import DummyOutput
 from monkeycode.config import AppConfig, SecretValue
 from monkeycode.errors import AuthenticationError
 from monkeycode.messages import StreamEvent
@@ -856,3 +861,283 @@ def test_fixed_console_footer_adapts_to_narrow_terminal(monkeypatch, tmp_path) -
 
     status = stdout.getvalue().split("\033[10;1H\033[2K", 1)[1].split(tui.RESET, 1)[0]
     assert tui._visible_len(status) <= 32
+
+
+def test_fixed_console_footer_clears_old_rows_after_terminal_resize(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    executor = create_default_executor(tmp_path)
+    stdout = StringIO()
+    footer_state = tui.ConsoleFooterState()
+    terminal_size = [80, 24]
+    monkeypatch.setattr(
+        tui.shutil,
+        "get_terminal_size",
+        lambda fallback: tuple(terminal_size),
+    )
+
+    tui._render_console_footer(
+        stdout,
+        tui.AgentMode.EXECUTE,
+        executor,
+        "deepseek-v4-pro",
+        footer_state=footer_state,
+    )
+    stdout.seek(0)
+    stdout.truncate(0)
+    terminal_size[:] = [120, 40]
+
+    tui._render_console_footer(
+        stdout,
+        tui.AgentMode.EXECUTE,
+        executor,
+        "deepseek-v4-pro",
+        footer_state=footer_state,
+    )
+
+    output = stdout.getvalue()
+    assert "\033[21;1H\033[2K" in output
+    assert "\033[37;1H\033[2K" + tui.DIM + "-" * 120 in output
+    assert "\033[39;1H\033[2K" + tui.DIM + "-" * 120 in output
+    assert "\033[40;1H\033[2K" in output
+
+    stdout.seek(0)
+    stdout.truncate(0)
+    terminal_size[:] = [60, 16]
+    tui._render_console_footer(
+        stdout,
+        tui.AgentMode.EXECUTE,
+        executor,
+        "deepseek-v4-pro",
+        footer_state=footer_state,
+    )
+
+    output = stdout.getvalue()
+    assert "\033[13;1H\033[2K" + tui.DIM + "-" * 60 in output
+    assert "\033[15;1H\033[2K" + tui.DIM + "-" * 60 in output
+    assert "\033[16;1H\033[2K" in output
+
+
+def test_console_resize_event_redraws_footer(monkeypatch, tmp_path) -> None:
+    executor = create_default_executor(tmp_path)
+    stdout = StringIO()
+    footer_state = tui.ConsoleFooterState(
+        terminal_columns=80,
+        terminal_lines=24,
+    )
+    keys = iter([None, "q", "u", "i", "t", "\r"])
+    source = SimpleNamespace(getwch=lambda: next(keys), kbhit=lambda: False)
+    monkeypatch.setattr(tui.shutil, "get_terminal_size", lambda fallback: (120, 40))
+
+    result = tui._read_console_line_from_source(
+        source,
+        stdout,
+        tui.AgentMode.EXECUTE,
+        executor,
+        tui.Registry(),
+        model_name="deepseek-v4-pro",
+        fixed_footer=True,
+        footer_state=footer_state,
+    )
+
+    output = stdout.getvalue()
+    assert result == "quit\n"
+    assert "\033[21;1H\033[2K" in output
+    assert "\033[37;1H\033[2K" + tui.DIM + "-" * 120 in output
+    assert footer_state.terminal_columns == 120
+    assert footer_state.terminal_lines == 40
+
+
+def test_fixed_footer_hides_placeholder_on_first_character(monkeypatch) -> None:
+    stdout = StringIO()
+    keys = iter(["x", "\b", "q", "u", "i", "t", "\r"])
+    source = SimpleNamespace(getwch=lambda: next(keys), kbhit=lambda: False)
+    monkeypatch.setattr(tui.shutil, "get_terminal_size", lambda fallback: (80, 24))
+
+    result = tui._read_console_line_from_source(
+        source,
+        stdout,
+        tui.AgentMode.EXECUTE,
+        None,
+        tui.Registry(),
+        model_name="deepseek-v4-pro",
+        fixed_footer=True,
+    )
+
+    output = stdout.getvalue()
+    assert result == "quit\n"
+    assert f"\033[22;1H\033[2K{tui.BLUE}›{tui.RESET} x" in output
+    assert "xend a message..." not in output
+    assert tui.INPUT_PLACEHOLDER in output
+
+
+def test_fixed_footer_slash_command_shows_completion_hint(monkeypatch) -> None:
+    stdout = StringIO()
+    keys = iter(["/", "\b", "q", "u", "i", "t", "\r"])
+    source = SimpleNamespace(getwch=lambda: next(keys), kbhit=lambda: False)
+    registry = tui.Registry()
+    tui.register_builtins(registry)
+    monkeypatch.setattr(tui.shutil, "get_terminal_size", lambda fallback: (80, 24))
+
+    result = tui._read_console_line_from_source(
+        source,
+        stdout,
+        tui.AgentMode.EXECUTE,
+        None,
+        registry,
+        model_name="deepseek-v4-pro",
+        fixed_footer=True,
+    )
+
+    output = stdout.getvalue()
+    assert result == "quit\n"
+    assert f"/{tui.DIM}clear{tui.RESET}" in output
+
+
+def test_prompt_toolkit_slash_completer_lists_commands() -> None:
+    registry = tui.Registry()
+    tui.register_builtins(registry)
+    completer = tui._SlashCommandCompleter(registry)
+
+    completions = list(
+        completer.get_completions(
+            Document("/st"),
+            CompleteEvent(completion_requested=True),
+        )
+    )
+
+    assert [completion.text for completion in completions] == ["status"]
+    assert completions[0].start_position == -2
+
+
+def test_prompt_toolkit_slash_suggests_first_matching_command() -> None:
+    registry = tui.Registry()
+    tui.register_builtins(registry)
+    suggest = tui._SlashCommandSuggest(registry)
+
+    suggestion = suggest.get_suggestion(Buffer(), Document("/"))
+
+    assert suggestion is not None
+    assert suggestion.text == "clear"
+
+
+def test_prompt_toolkit_input_owns_placeholder_and_footer(monkeypatch) -> None:
+    captured = {}
+
+    class FakePromptSession:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+            self.layout = SimpleNamespace(
+                container=tui.HSplit([]),
+                current_window=SimpleNamespace(height=None),
+            )
+            self.app = SimpleNamespace(full_screen=False)
+            captured["container"] = self.layout.container
+            captured["input_window"] = self.layout.current_window
+            captured["session"] = self
+
+        def prompt(self, message):
+            captured["message"] = message()
+            captured["toolbar"] = captured["bottom_toolbar"]()
+            return "hello"
+
+    stdout = StringIO()
+    monkeypatch.setattr(tui, "PromptSession", FakePromptSession)
+    monkeypatch.setattr(tui.shutil, "get_terminal_size", lambda fallback: (80, 24))
+
+    result = tui._read_prompt_toolkit_line(
+        stdout,
+        tui.AgentMode.EXECUTE,
+        None,
+        tui.Registry(),
+        "deepseek-v4-pro",
+        banner_text="banner one\nbanner two\n",
+        transcript="You > hello\n\nworld",
+    )
+
+    assert result == "hello\n"
+    assert captured["placeholder"] == [("class:placeholder", "Send a message...")]
+    assert captured["erase_when_done"] is True
+    assert captured["reserve_space_for_menu"] == 0
+    assert captured["message"][0] == ("class:separator", "-" * 79)
+    assert captured["toolbar"][0] == ("class:separator", "-" * 79)
+    assert captured["container"].align == tui.VerticalAlign.BOTTOM
+    input_height = captured["input_window"].height
+    assert (input_height.min, input_height.max, input_height.preferred) == (1, 1, 1)
+    status = captured["toolbar"][-1][1]
+    assert len(status) == 79
+    assert status.endswith("deepseek-v4-pro")
+    assert captured["session"].app.full_screen is True
+    root = captured["session"].layout.container
+    assert isinstance(root, tui.HSplit)
+    assert len(root.children) == 3
+    assert root.children[0].height.preferred == 2
+    toolbar_style = captured["style"].get_attrs_for_style_str(
+        "class:bottom-toolbar"
+    )
+    assert toolbar_style.reverse is False
+    assert "You > hello" in stdout.getvalue()
+
+
+def test_prompt_transcript_keeps_user_and_assistant_messages() -> None:
+    session = tui.ChatSession()
+    session.add_user_message("question")
+    session.add_assistant_message("answer")
+    session.add_tool_result("tool-1", "hidden tool payload")
+
+    transcript = tui._render_session_transcript(session)
+
+    assert transcript == "You > question\n\nanswer"
+
+
+def test_persistent_tui_has_one_full_screen_three_part_layout(monkeypatch) -> None:
+    monkeypatch.setattr(tui.shutil, "get_terminal_size", lambda fallback: (100, 30))
+    with create_pipe_input() as pipe_input:
+        screen = tui.PersistentTui(
+            config(),
+            None,
+            tui.Registry(),
+            mode_getter=lambda: tui.AgentMode.EXECUTE,
+            initial_transcript="restored history",
+            prompt_input=pipe_input,
+            prompt_output=DummyOutput(),
+        )
+
+        root = screen._session.layout.container
+        assert isinstance(root, tui.HSplit)
+        assert len(root.children) == 3
+        assert screen._session.app.full_screen is True
+        assert screen._session.app.renderer.full_screen is True
+        assert screen._transcript_buffer.text == "restored history"
+        assert "██" in screen._banner
+        prompt_message = screen._session.message()
+        assert prompt_message[0] == ("class:separator", "-" * 99)
+        assert prompt_message[-1] == ("class:prompt", "› ")
+        header = root.children[0].get_container()
+        assert header.height.preferred == 13
+
+        monkeypatch.setattr(tui.shutil, "get_terminal_size", lambda fallback: (60, 12))
+        compact_header = root.children[0].get_container()
+        assert compact_header.height.preferred == 1
+
+
+def test_persistent_tui_routes_input_and_output_through_transcript() -> None:
+    with create_pipe_input() as pipe_input:
+        screen = tui.PersistentTui(
+            config(),
+            None,
+            tui.Registry(),
+            mode_getter=lambda: tui.AgentMode.EXECUTE,
+            prompt_input=pipe_input,
+            prompt_output=DummyOutput(),
+        )
+
+        screen._accept_input(SimpleNamespace(text="hello"))
+        screen.write(f"{tui.STATUS_GRAY}[tool] done{tui.RESET}\n")
+        screen._drain_output()
+
+        assert screen.readline() == "hello\n"
+        assert "You > hello" in screen._transcript_buffer.text
+        assert "[tool] done" in screen._transcript_buffer.text
+        assert "\033" not in screen._transcript_buffer.text

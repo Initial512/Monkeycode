@@ -2,15 +2,30 @@ from __future__ import annotations
 
 import asyncio
 import random
+import re
 import shutil
 import sys
+import threading
 import time
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from queue import Empty
+from queue import Empty, Queue
 from typing import Any
 from typing import TYPE_CHECKING, TextIO
+
+from prompt_toolkit import PromptSession
+from prompt_toolkit.auto_suggest import AutoSuggest, Suggestion
+from prompt_toolkit.buffer import Buffer
+from prompt_toolkit.completion import Completer, Completion
+from prompt_toolkit.document import Document
+from prompt_toolkit.formatted_text import ANSI, FormattedText
+from prompt_toolkit.key_binding import KeyBindings
+from prompt_toolkit.layout.containers import HSplit, VerticalAlign, Window
+from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
+from prompt_toolkit.layout.dimension import Dimension
+from prompt_toolkit.layout import DynamicContainer
+from prompt_toolkit.styles import Style
 
 from monkeycode.agent import AgentRunner
 from monkeycode.command import CompletionMenu, Kind, Registry, SkillSummary, parse, register_builtins, register_skills_as_commands
@@ -53,6 +68,7 @@ CLEAR_TERMINAL_VIEW = "\033[2J\033[3J\033[H"
 ACCENT_CODES = [202, 208, 214, 179, 141, 111, 79, 203]
 FIXED_FOOTER_ROWS = 4
 INPUT_PLACEHOLDER = "Send a message..."
+_ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
 
 
 @dataclass
@@ -84,6 +100,8 @@ class LoopState:
 @dataclass
 class ConsoleFooterState:
     input_rows: int = 1
+    terminal_columns: int = 0
+    terminal_lines: int = 0
 
 
 def _visible_len(text: str) -> int:
@@ -119,8 +137,12 @@ def _center(content: str, width: int) -> str:
     return f"|{' ' * left}{content}{' ' * right}|"
 
 
-def _pixel_monkey(accent_code: int) -> list[str]:
-    pixel = f"\033[48;5;{accent_code}m  {RESET}"
+def _pixel_monkey(accent_code: int, *, solid_pixels: bool = False) -> list[str]:
+    pixel = (
+        f"\033[38;5;{accent_code}m██{RESET}"
+        if solid_pixels
+        else f"\033[48;5;{accent_code}m  {RESET}"
+    )
     blank = "  "
     patterns = [
         "00111100",
@@ -138,11 +160,12 @@ def render_startup_banner(
     *,
     cwd: str | None = None,
     accent_code: int | None = None,
+    solid_pixels: bool = False,
 ) -> str:
     current_dir = cwd or str(Path.cwd())
     selected_accent = accent_code or random.choice(ACCENT_CODES)
     accent = f"\033[38;5;{selected_accent}m"
-    monkey_icon = _pixel_monkey(selected_accent)
+    monkey_icon = _pixel_monkey(selected_accent, solid_pixels=solid_pixels)
     width = 70
     title = f" {accent}MonkeyCode{RESET} {DIM}v0.1.0{RESET} "
     title_width = _visible_len(title)
@@ -353,6 +376,9 @@ class LoopCommandUI:
         self.state.usage_total = 0
         _dispatch_loop_hook(self.state, "session.cleared")
         _dispatch_loop_hook(self.state, "session.started")
+        if isinstance(self.stdout, PersistentTui):
+            self.stdout.clear_transcript()
+            return
         _clear_terminal_view(self.stdout)
         _write_text(self.stdout, render_startup_banner(self.state.config))
         self.stdout.flush()
@@ -549,8 +575,6 @@ def run_chat_loop(
                 session.replace_messages(restore.messages)
         else:
             archive = SessionArchive.create(root)
-    if tool_executor is not None:
-        tool_executor.permission_manager.set_prompter(TuiPermissionPrompter(stdin, stdout))
     state = LoopState(
         config=config,
         provider=provider,
@@ -570,53 +594,82 @@ def run_chat_loop(
         agent=None,  # type: ignore[arg-type]
     )
     state.agent = _build_agent(state)
-    command_ui = LoopCommandUI(state, stdin, stdout)
     if enable_local_state and resume_session_id and session.messages:
         state.agent.compact_now(state.session)
         _dispatch_loop_hook(state, "session.resumed")
     else:
         _dispatch_loop_hook(state, "session.started")
     fixed_footer = _should_use_fixed_footer(stdin, stdout)
-    if fixed_footer:
-        _clear_terminal_view(stdout)
-    _write_text(stdout, render_startup_banner(config))
-    stdout.flush()
+    persistent_mode = fixed_footer and stdin is sys.stdin and stdout is sys.stdout
+    persistent_tui: PersistentTui | None = None
+    if persistent_mode:
+        persistent_tui = PersistentTui(
+            config,
+            tool_executor,
+            command_registry,
+            mode_getter=lambda: state.mode,
+            initial_transcript=_render_session_transcript(state.session),
+        )
+        persistent_tui.start()
+        stdin = persistent_tui
+        stdout = persistent_tui
+    else:
+        if fixed_footer:
+            _clear_terminal_view(stdout)
+        _write_text(stdout, render_startup_banner(config))
+        stdout.flush()
+    if tool_executor is not None:
+        tool_executor.permission_manager.set_prompter(TuiPermissionPrompter(stdin, stdout))
+    command_ui = LoopCommandUI(state, stdin, stdout)
+    try:
+        return _run_chat_interaction(
+            state,
+            command_ui,
+            command_registry,
+            stdin,
+            stdout,
+            fixed_footer=fixed_footer,
+        )
+    finally:
+        if persistent_tui is not None:
+            persistent_tui.close()
 
+
+def _run_chat_interaction(
+    state: LoopState,
+    command_ui: LoopCommandUI,
+    command_registry: Registry,
+    stdin: TextIO,
+    stdout: TextIO,
+    *,
+    fixed_footer: bool,
+) -> int:
     while True:
         _consume_task_notifications(state, stdout)
-        if fixed_footer:
-            _render_console_footer(
-                stdout,
-                state.mode,
-                tool_executor,
-                config.model,
-            )
-        else:
-            _write_text(stdout, _prompt_for_mode(state.mode, tool_executor))
+        if not fixed_footer:
+            _write_text(stdout, _prompt_for_mode(state.mode, state.tool_executor))
             stdout.flush()
         user_input = _read_user_input(
             stdin,
             stdout,
             state.mode,
-            tool_executor,
+            state.tool_executor,
             command_registry,
-            model_name=config.model,
+            model_name=state.config.model,
             fixed_footer=fixed_footer,
         )
         if user_input == "":
             if state.archive is not None:
                 state.archive.end()
             _dispatch_loop_hook(state, "session.ended")
-            if fixed_footer:
-                _teardown_console_footer(stdout)
-            else:
+            if not fixed_footer:
                 _write_text(stdout, "\n")
             stdout.flush()
             return 0
 
         raw_content = user_input.lstrip("\ufeff").rstrip("\r\n")
         if raw_content in PERMISSION_TOGGLE_SEQUENCES:
-            _write_permission_toggle(stdout, tool_executor)
+            _write_permission_toggle(stdout, state.tool_executor)
             continue
 
         content = raw_content.strip()
@@ -629,14 +682,10 @@ def run_chat_loop(
             if state.archive is not None:
                 state.archive.end()
             _dispatch_loop_hook(state, "session.ended")
-            if fixed_footer:
-                _teardown_console_footer(stdout)
             return 0
 
         if _dispatch_slash(command, command_registry, command_ui):
             if state.quit_requested:
-                if fixed_footer:
-                    _teardown_console_footer(stdout)
                 return 0
             if state.pending_prompt is not None:
                 _, prompt_text = state.pending_prompt
@@ -873,17 +922,22 @@ def _read_user_input(
     *,
     model_name: str = "",
     fixed_footer: bool = False,
+    footer_state: ConsoleFooterState | None = None,
+    banner_text: str = "",
+    transcript: str = "",
 ) -> str:
-    if fixed_footer:
-        # Windows IME 需要 cooked console input 才能先完成拼音组合并提交最终
-        # Unicode 文本。msvcrt.getwch() 会截获原始字母键，使候选词无法进入缓冲区。
-        text = stdin.readline()
-        if not text:
-            _teardown_console_footer(stdout)
-            return ""
-        committed = text.rstrip("\r\n")
-        _commit_console_footer_input(stdout, committed)
-        return committed + "\n"
+    if isinstance(stdin, PersistentTui):
+        return stdin.readline()
+    if fixed_footer and stdin is sys.stdin and stdout is sys.stdout:
+        return _read_prompt_toolkit_line(
+            stdout,
+            mode,
+            tool_executor,
+            command_registry,
+            model_name,
+            banner_text=banner_text,
+            transcript=transcript,
+        )
     if _should_use_console_reader(stdin):
         return _read_console_line(
             stdout,
@@ -891,9 +945,434 @@ def _read_user_input(
             tool_executor,
             command_registry,
             model_name=model_name,
-            fixed_footer=fixed_footer,
+            fixed_footer=False,
         )
+    if fixed_footer:
+        text = stdin.readline()
+        if not text:
+            return ""
+        committed = text.rstrip("\r\n")
+        _commit_console_footer_input(
+            stdout,
+            committed,
+            footer_state=footer_state,
+        )
+        return committed + "\n"
     return stdin.readline()
+
+
+class _SlashCommandCompleter(Completer):
+    def __init__(self, registry: Registry) -> None:
+        self.registry = registry
+
+    def get_completions(self, document: Document, complete_event):
+        text = document.text_before_cursor
+        if not text.startswith("/") or any(char.isspace() for char in text):
+            return
+        prefix = text[1:]
+        for command in self.registry.prefix_match(text):
+            yield Completion(
+                command.name,
+                start_position=-len(prefix),
+                display=f"/{command.name}  {command.description}",
+            )
+
+
+class _SlashCommandSuggest(AutoSuggest):
+    def __init__(self, registry: Registry) -> None:
+        self.registry = registry
+
+    def get_suggestion(
+        self,
+        buffer: Buffer,
+        document: Document,
+    ) -> Suggestion | None:
+        text = document.text_before_cursor
+        if not text.startswith("/") or any(char.isspace() for char in text):
+            return None
+        matches = self.registry.prefix_match(text)
+        if not matches:
+            return None
+        completed = f"/{matches[0].name}"
+        if not completed.startswith(text):
+            return None
+        return Suggestion(completed[len(text) :])
+
+
+class PersistentTui:
+    """单实例全屏 TUI：固定顶部、可伸缩对话区和固定底部输入区。"""
+
+    encoding = "utf-8"
+
+    def __init__(
+        self,
+        config: AppConfig,
+        tool_executor: ToolExecutor | None,
+        command_registry: Registry,
+        mode_getter,
+        *,
+        initial_transcript: str = "",
+        prompt_input=None,
+        prompt_output=None,
+    ) -> None:
+        self.config = config
+        self.tool_executor = tool_executor
+        self.command_registry = command_registry
+        self.mode_getter = mode_getter
+        self._prompt_input = prompt_input
+        self._prompt_output = prompt_output
+        self._input_queue: Queue[str] = Queue()
+        self._pending_output: list[str] = []
+        self._pending_lock = threading.Lock()
+        self._flush_scheduled = False
+        self._started = threading.Event()
+        self._closed = False
+        self._thread: threading.Thread | None = None
+        self._transcript_buffer = Buffer(
+            document=Document(
+                initial_transcript,
+                cursor_position=len(initial_transcript),
+            ),
+            read_only=True,
+        )
+        self._banner = render_startup_banner(
+            config,
+            solid_pixels=True,
+        ).rstrip("\n")
+        self._session = self._create_session()
+
+    def _create_session(self) -> PromptSession[str]:
+        bindings = KeyBindings()
+
+        @bindings.add("s-tab", eager=True, save_before=lambda event: False)
+        def _cycle_permissions(event) -> None:
+            if self.tool_executor is not None:
+                _cycle_permission_mode(self.tool_executor)
+
+        def message() -> FormattedText:
+            columns, _ = shutil.get_terminal_size(fallback=(80, 24))
+            usable_columns = max(1, columns - 1)
+            return FormattedText(
+                [
+                    ("class:separator", "-" * usable_columns),
+                    ("", "\n"),
+                    ("class:prompt", "› "),
+                ]
+            )
+
+        def bottom_toolbar() -> FormattedText:
+            columns, _ = shutil.get_terminal_size(fallback=(80, 24))
+            usable_columns = max(1, columns - 1)
+            permission = (
+                _permission_mode_label(self.tool_executor.permission_manager.mode)
+                if self.tool_executor is not None
+                else "Tools disabled"
+            )
+            mode = self.mode_getter()
+            mode_prefix = "PLAN · " if mode == AgentMode.PLAN else ""
+            left = f"{mode_prefix}{permission} (shift+tab to cycle)"
+            right = self.config.model
+            if len(left) + len(right) + 1 > usable_columns:
+                left = f"{mode_prefix}{permission}"
+            right = right[-max(0, usable_columns - len(left) - 1) :]
+            gap = max(1, usable_columns - len(left) - len(right))
+            return FormattedText(
+                [
+                    ("class:separator", "-" * usable_columns),
+                    ("", "\n"),
+                    ("class:status", f"{left}{' ' * gap}{right}"),
+                ]
+            )
+
+        style = Style.from_dict(
+            {
+                "separator": "ansibrightblack",
+                "prompt": "ansibrightcyan",
+                "placeholder": "ansibrightblack",
+                "status": "ansibrightblack",
+                "completion-menu": "bg:#202020 #c0c0c0",
+                "completion-menu.completion.current": "bg:#444444 #ffffff",
+                "bottom-toolbar": "noreverse",
+                "bottom-toolbar.text": "noreverse ansibrightblack",
+            }
+        )
+        session: PromptSession[str] = PromptSession(
+            message=message,
+            completer=_SlashCommandCompleter(self.command_registry),
+            auto_suggest=_SlashCommandSuggest(self.command_registry),
+            complete_while_typing=True,
+            reserve_space_for_menu=0,
+            placeholder=FormattedText(
+                [("class:placeholder", INPUT_PLACEHOLDER)]
+            ),
+            bottom_toolbar=bottom_toolbar,
+            key_bindings=bindings,
+            style=style,
+            erase_when_done=False,
+            input=self._prompt_input,
+            output=self._prompt_output,
+        )
+        session.default_buffer.accept_handler = self._accept_input
+        if isinstance(session.layout.container, HSplit):
+            session.layout.container.align = VerticalAlign.BOTTOM
+        session.layout.current_window.height = Dimension.exact(1)
+
+        full_banner = Window(
+            FormattedTextControl(ANSI(self._banner)),
+            height=Dimension.exact(len(self._banner.splitlines())),
+            wrap_lines=False,
+            always_hide_cursor=True,
+        )
+        compact_banner = Window(
+            FormattedTextControl(
+                lambda: FormattedText(
+                    [
+                        ("class:prompt", " MonkeyCode"),
+                        ("class:status", f" v0.1.0 · {self.config.model}"),
+                    ]
+                )
+            ),
+            height=Dimension.exact(1),
+            always_hide_cursor=True,
+        )
+
+        def header():
+            columns, lines = shutil.get_terminal_size(fallback=(80, 24))
+            return full_banner if lines >= 18 and columns >= 72 else compact_banner
+
+        transcript_window = Window(
+            BufferControl(buffer=self._transcript_buffer, focusable=False),
+            wrap_lines=True,
+            always_hide_cursor=True,
+        )
+        session.layout.container = HSplit(
+            [
+                DynamicContainer(header),
+                transcript_window,
+                session.layout.container,
+            ]
+        )
+        # PromptSession 不公开 full_screen 构造参数；Application 和已经创建的
+        # Renderer 必须同时切换，不能只改 Application 标志。
+        session.app.full_screen = True
+        session.app.renderer.full_screen = True
+        return session
+
+    def _accept_input(self, buffer: Buffer) -> bool:
+        text = buffer.text
+        self.write(f"You > {text}\n")
+        self._input_queue.put(text + "\n")
+        return False
+
+    def start(self) -> None:
+        self._session.app.pre_run_callables.append(self._on_started)
+        self._thread = threading.Thread(
+            target=self._run,
+            daemon=True,
+            name="monkeycode-tui",
+        )
+        self._thread.start()
+        if not self._started.wait(timeout=5):
+            raise RuntimeError("MonkeyCode TUI failed to start")
+
+    def _on_started(self) -> None:
+        self._started.set()
+        self._drain_output()
+
+    def _run(self) -> None:
+        try:
+            self._session.app.run()
+        except (EOFError, KeyboardInterrupt):
+            pass
+        finally:
+            if not self._closed:
+                self._input_queue.put("")
+
+    def readline(self, _size: int = -1) -> str:
+        return self._input_queue.get()
+
+    def write(self, text: str) -> int:
+        plain = _ANSI_ESCAPE_RE.sub("", text).replace("\r", "")
+        if not plain:
+            return len(text)
+        with self._pending_lock:
+            self._pending_output.append(plain)
+            if self._flush_scheduled:
+                return len(text)
+            self._flush_scheduled = True
+        loop = self._session.app.loop
+        if loop is not None:
+            loop.call_soon_threadsafe(self._drain_output)
+        return len(text)
+
+    def _drain_output(self) -> None:
+        with self._pending_lock:
+            pending = "".join(self._pending_output)
+            self._pending_output.clear()
+            self._flush_scheduled = False
+        if pending:
+            text = self._transcript_buffer.text + pending
+            self._transcript_buffer.set_document(
+                Document(text, cursor_position=len(text)),
+                bypass_readonly=True,
+            )
+        self._session.app.invalidate()
+
+    def flush(self) -> None:
+        return None
+
+    def isatty(self) -> bool:
+        return True
+
+    def clear_transcript(self) -> None:
+        def clear() -> None:
+            self._transcript_buffer.set_document(
+                Document("", cursor_position=0),
+                bypass_readonly=True,
+            )
+            self._session.app.invalidate()
+
+        loop = self._session.app.loop
+        if loop is not None:
+            loop.call_soon_threadsafe(clear)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        loop = self._session.app.loop
+        if loop is not None and self._session.app.is_running:
+            loop.call_soon_threadsafe(self._session.app.exit)
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+
+
+def _read_prompt_toolkit_line(
+    stdout: TextIO,
+    mode: AgentMode,
+    tool_executor: ToolExecutor | None,
+    command_registry: Registry,
+    model_name: str,
+    *,
+    banner_text: str = "",
+    transcript: str = "",
+) -> str:
+    bindings = KeyBindings()
+
+    @bindings.add("s-tab", eager=True, save_before=lambda event: False)
+    def _cycle_permissions(event) -> None:
+        if tool_executor is not None:
+            _cycle_permission_mode(tool_executor)
+
+    def message() -> FormattedText:
+        columns, _ = shutil.get_terminal_size(fallback=(80, 24))
+        usable_columns = max(1, columns - 1)
+        return FormattedText(
+            [
+                ("class:separator", "-" * usable_columns),
+                ("", "\n"),
+                ("class:prompt", "› "),
+            ]
+        )
+
+    def bottom_toolbar() -> FormattedText:
+        columns, _ = shutil.get_terminal_size(fallback=(80, 24))
+        usable_columns = max(1, columns - 1)
+        permission = (
+            _permission_mode_label(tool_executor.permission_manager.mode)
+            if tool_executor is not None
+            else "Tools disabled"
+        )
+        mode_prefix = "PLAN · " if mode == AgentMode.PLAN else ""
+        left = f"{mode_prefix}{permission} (shift+tab to cycle)"
+        right = model_name
+        if len(left) + len(right) + 1 > usable_columns:
+            left = f"{mode_prefix}{permission}"
+        right = right[-max(0, usable_columns - len(left) - 1) :]
+        gap = max(1, usable_columns - len(left) - len(right))
+        status = f"{left}{' ' * gap}{right}"
+        return FormattedText(
+            [
+                ("class:separator", "-" * usable_columns),
+                ("", "\n"),
+                ("class:status", status),
+            ]
+        )
+
+    style = Style.from_dict(
+        {
+            "separator": "ansibrightblack",
+            "prompt": "ansibrightcyan",
+            "placeholder": "ansibrightblack",
+            "status": "ansibrightblack",
+            "completion-menu": "bg:#202020 #c0c0c0",
+            "completion-menu.completion.current": "bg:#444444 #ffffff",
+            "bottom-toolbar": "noreverse",
+            "bottom-toolbar.text": "noreverse ansibrightblack",
+        }
+    )
+    session: PromptSession[str] = PromptSession(
+        completer=_SlashCommandCompleter(command_registry),
+        auto_suggest=_SlashCommandSuggest(command_registry),
+        complete_while_typing=True,
+        # 补全菜单使用浮层显示，不能预留固定高度，否则输入栏与状态栏之间
+        # 会永久出现一大片空白。
+        reserve_space_for_menu=0,
+        placeholder=FormattedText(
+            [("class:placeholder", INPUT_PLACEHOLDER)]
+        ),
+        bottom_toolbar=bottom_toolbar,
+        key_bindings=bindings,
+        style=style,
+        erase_when_done=True,
+    )
+    if isinstance(session.layout.container, HSplit):
+        session.layout.container.align = VerticalAlign.BOTTOM
+    session.layout.current_window.height = Dimension.exact(1)
+    if banner_text:
+        banner = banner_text.rstrip("\n")
+        banner_window = Window(
+            FormattedTextControl(ANSI(banner)),
+            height=Dimension.exact(len(banner.splitlines())),
+            wrap_lines=False,
+            always_hide_cursor=True,
+        )
+        transcript_buffer = Buffer(
+            document=Document(transcript, cursor_position=len(transcript)),
+            read_only=True,
+        )
+        transcript_window = Window(
+            BufferControl(buffer=transcript_buffer, focusable=False),
+            wrap_lines=True,
+            always_hide_cursor=True,
+        )
+        session.layout.container = HSplit(
+            [
+                banner_window,
+                transcript_window,
+                session.layout.container,
+            ]
+        )
+        session.app.full_screen = True
+    try:
+        text = session.prompt(message)
+    except EOFError:
+        return ""
+    _write_text(stdout, f"You > {text}\n")
+    stdout.flush()
+    return text + "\n"
+
+
+def _render_session_transcript(session: ChatSession) -> str:
+    lines: list[str] = []
+    for message in session.messages:
+        if not isinstance(message.content, str) or not message.content:
+            continue
+        if message.role == "user":
+            lines.append(f"You > {message.content}")
+        elif message.role == "assistant":
+            lines.append(message.content)
+    return "\n\n".join(lines)
 
 
 def _should_use_console_reader(stdin: TextIO) -> bool:
@@ -916,16 +1395,52 @@ def _read_console_line(
     *,
     model_name: str = "",
     fixed_footer: bool = False,
+    footer_state: ConsoleFooterState | None = None,
 ) -> str:
     import msvcrt
 
+    return _read_console_line_from_source(
+        msvcrt,
+        stdout,
+        mode,
+        tool_executor,
+        command_registry,
+        model_name=model_name,
+        fixed_footer=fixed_footer,
+        footer_state=footer_state,
+    )
+
+
+def _read_console_line_from_source(
+    msvcrt,
+    stdout: TextIO,
+    mode: AgentMode,
+    tool_executor: ToolExecutor | None,
+    command_registry: Registry,
+    *,
+    model_name: str = "",
+    fixed_footer: bool = False,
+    footer_state: ConsoleFooterState | None = None,
+) -> str:
+
     buffer: list[str] = []
     completion = CompletionMenu()
-    footer_state = ConsoleFooterState()
+    footer_state = footer_state or ConsoleFooterState()
     pasted_burst = False
     pasted_carriage_return = False
     while True:
         char = msvcrt.getwch()
+        if char is None:
+            if fixed_footer:
+                _render_console_footer(
+                    stdout,
+                    mode,
+                    tool_executor,
+                    model_name,
+                    buffer,
+                    footer_state=footer_state,
+                )
+            continue
         if char in {"\x00", "\xe0"}:
             key = msvcrt.getwch()
             if completion.active and key in {"H", "P"}:
@@ -1326,9 +1841,11 @@ def _render_console_footer(
     footer_state: ConsoleFooterState | None = None,
 ) -> None:
     columns, lines = shutil.get_terminal_size(fallback=(80, 24))
-    if lines <= FIXED_FOOTER_ROWS + 2:
-        return
     state = footer_state or ConsoleFooterState()
+    if lines <= FIXED_FOOTER_ROWS + 2:
+        state.terminal_columns = columns
+        state.terminal_lines = lines
+        return
     status_row = lines
     bottom_rule_row = status_row - 1
     buffer_text = "".join(buffer or [])
@@ -1342,7 +1859,11 @@ def _render_console_footer(
     first_input_row = bottom_rule_row - input_rows
     top_rule_row = first_input_row - 1
     content_bottom = top_rule_row - 1
-    previous_top_rule_row = lines - max(1, state.input_rows) - 3
+    previous_top_rule_row = (
+        state.terminal_lines - max(1, state.input_rows) - 2
+        if state.terminal_lines
+        else top_rule_row
+    )
 
     permission = (
         _permission_mode_label(tool_executor.permission_manager.mode)
@@ -1362,7 +1883,11 @@ def _render_console_footer(
     status = f"{left}{' ' * gap}{right}"
 
     _write_text(stdout, f"\033[1;{content_bottom}r")
-    for row in range(min(top_rule_row, previous_top_rule_row), status_row + 1):
+    if state.terminal_lines:
+        previous_bottom = min(state.terminal_lines, lines)
+        for row in range(max(1, previous_top_rule_row), previous_bottom + 1):
+            _write_text(stdout, f"\033[{row};1H\033[2K")
+    for row in range(top_rule_row, status_row + 1):
         _write_text(stdout, f"\033[{row};1H\033[2K")
     rule = "-" * columns
     _write_text(stdout, f"\033[{top_rule_row};1H\033[2K{DIM}{rule}{RESET}")
@@ -1389,6 +1914,8 @@ def _render_console_footer(
     )
     _write_text(stdout, f"\033[{first_input_row + input_rows - 1};{cursor_column}H")
     state.input_rows = input_rows
+    state.terminal_columns = columns
+    state.terminal_lines = lines
     stdout.flush()
 
 
