@@ -12,6 +12,7 @@ from monkeycode.hooks.types import (
     HookMatchClause,
     HookRule,
 )
+from monkeycode.tools.base import ToolResult
 
 
 def prompt_rule(
@@ -116,3 +117,30 @@ def test_action_exception_does_not_escape() -> None:
 
     assert result.matched_rules == ["bad"]
     assert result.action_results[0].success is False
+
+
+def test_subagent_launch_failure_is_reported_without_blocking_event() -> None:
+    rule = HookRule(
+        id="investigate",
+        event="tool.error",
+        action=HookActionSpec(
+            type="subagent",
+            params={"prompt": "investigate", "subagent_type": "missing"},
+        ),
+    )
+    engine = HookEngine(
+        HookConfig(rules=[rule]),
+        subagent_launcher=lambda arguments: ToolResult(
+            tool_name="Agent",
+            success=False,
+            error_type="unknown_subagent_type",
+            error_message="unknown subagent_type: missing",
+        ),
+    )
+
+    result = engine.dispatch("tool.error", {"tool": {"name": "run_command"}})
+
+    assert result.matched_rules == ["investigate"]
+    assert result.action_results[0].success is False
+    assert result.action_results[0].error_message == "unknown subagent_type: missing"
+    assert result.tool_decision.allowed is True

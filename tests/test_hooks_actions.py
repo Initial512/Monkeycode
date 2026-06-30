@@ -10,6 +10,7 @@ from monkeycode.hooks.logging import REDACTED, redact
 from monkeycode.hooks.types import HookActionSpec, HookEventContext, HookRule
 from monkeycode.permissions import PermissionMode
 from monkeycode.tools import create_default_executor
+from monkeycode.tools.base import ToolResult
 
 
 def rule(action_type: str, params: dict, *, timeout: float | None = None) -> HookRule:
@@ -30,16 +31,81 @@ def test_redact_masks_sensitive_values() -> None:
     }
 
 
-def test_prompt_and_subagent_actions() -> None:
+def test_prompt_action() -> None:
     runner = HookActionRunner()
 
     prompt = runner.run(rule("prompt", {"content": "hello", "target": "next_prompt"}), HookEventContext())
-    subagent = runner.run(rule("subagent", {"name": "worker"}), HookEventContext())
 
     assert prompt.success is True
     assert prompt.prompt_content == "hello"
-    assert subagent.success is True
-    assert "not connected" in subagent.output["message"]
+
+
+def test_subagent_action_launches_background_agent_with_safe_event_context() -> None:
+    captured: list[dict] = []
+
+    def launch(arguments: dict) -> ToolResult:
+        captured.append(arguments)
+        return ToolResult(
+            tool_name="Agent",
+            success=True,
+            output={"task_id": "task_1234", "status": "async_launched"},
+        )
+
+    runner = HookActionRunner(subagent_launcher=launch)
+    result = runner.run(
+        rule(
+            "subagent",
+            {
+                "prompt": "Investigate the failure",
+                "subagent_type": "explore",
+                "name": "hook-investigator",
+                "isolation": "none",
+            },
+        ),
+        HookEventContext.from_values(
+            event={"name": "tool.error"},
+            tool={
+                "name": "run_command",
+                "arguments": {"command": "build", "api_key": "secret"},
+                "result": {"error": "failed"},
+            },
+        ),
+    )
+
+    assert result.success is True
+    assert result.output == {
+        "task_id": "task_1234",
+        "status": "async_launched",
+        "name": "hook-investigator",
+    }
+    assert captured[0]["run_in_background"] is True
+    assert captured[0]["subagent_type"] == "explore"
+    assert captured[0]["isolation"] == "none"
+    assert "Investigate the failure" in captured[0]["prompt"]
+    assert '"name": "tool.error"' in captured[0]["prompt"]
+    assert REDACTED in captured[0]["prompt"]
+    assert "secret" not in captured[0]["prompt"]
+
+
+def test_subagent_action_limits_hook_context_size() -> None:
+    captured: list[dict] = []
+
+    def launch(arguments: dict) -> ToolResult:
+        captured.append(arguments)
+        return ToolResult(
+            tool_name="Agent",
+            success=True,
+            output={"task_id": "task_1234", "status": "async_launched"},
+        )
+
+    result = HookActionRunner(subagent_launcher=launch).run(
+        rule("subagent", {"prompt": "inspect"}),
+        HookEventContext.from_values(tool={"result": "x" * 20000}),
+    )
+
+    assert result.success is True
+    assert "...[truncated]" in captured[0]["prompt"]
+    assert len(captured[0]["prompt"]) < 8200
 
 
 def test_command_action_uses_tool_executor(tmp_path: Path) -> None:

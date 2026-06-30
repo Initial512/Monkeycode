@@ -7,15 +7,24 @@ import urllib.error
 import urllib.request
 from typing import Any
 
-from monkeycode.hooks.logging import log_hook_event
+from monkeycode.hooks.logging import log_hook_event, redact
 from monkeycode.hooks.types import HookActionResult, HookEventContext, HookRule
 from monkeycode.messages import ToolCall
 from monkeycode.tools.base import ToolResult
 
+MAX_SUBAGENT_CONTEXT_CHARS = 8000
+
 
 class HookActionRunner:
-    def __init__(self, *, tool_executor: Any = None, logger: logging.Logger | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        tool_executor: Any = None,
+        subagent_launcher: Any = None,
+        logger: logging.Logger | None = None,
+    ) -> None:
         self.tool_executor = tool_executor
+        self.subagent_launcher = subagent_launcher
         self.logger = logger or logging.getLogger("monkeycode.hooks")
 
     def run(self, rule: HookRule, context: HookEventContext) -> HookActionResult:
@@ -28,7 +37,7 @@ class HookActionRunner:
             elif rule.action.type == "http":
                 result = self._run_http(rule)
             elif rule.action.type == "subagent":
-                result = self._run_subagent(rule)
+                result = self._run_subagent(rule, context)
             else:
                 result = HookActionResult(
                     success=False,
@@ -152,12 +161,44 @@ class HookActionRunner:
                 error_message=f"{exc.__class__.__name__}: {exc}",
             )
 
-    def _run_subagent(self, rule: HookRule) -> HookActionResult:
-        message = "SubAgent action is configured but real execution is not connected yet."
+    def _run_subagent(self, rule: HookRule, context: HookEventContext) -> HookActionResult:
+        if self.subagent_launcher is None:
+            return HookActionResult(
+                success=False,
+                action_type="subagent",
+                error_message="subagent action requires a launcher",
+            )
+        prompt = str(rule.action.params.get("prompt", "")).strip()
+        safe_context = json.dumps(
+            redact(context.data),
+            ensure_ascii=False,
+            sort_keys=True,
+            default=str,
+        )
+        if len(safe_context) > MAX_SUBAGENT_CONTEXT_CHARS:
+            safe_context = safe_context[: MAX_SUBAGENT_CONTEXT_CHARS - 16] + "...[truncated]"
+        arguments: dict[str, Any] = {
+            "prompt": f"{prompt}\n\n<hook_context>\n{safe_context}\n</hook_context>",
+            "run_in_background": True,
+        }
+        for key in ("subagent_type", "name", "model", "isolation"):
+            value = rule.action.params.get(key)
+            if value not in (None, ""):
+                arguments[key] = value
+        result: ToolResult = self.subagent_launcher(arguments)
+        if not result.success:
+            return HookActionResult(
+                success=False,
+                action_type="subagent",
+                output=result.to_dict(),
+                error_message=result.error_message,
+            )
+        output = dict(result.output) if isinstance(result.output, dict) else {"result": result.output}
+        output["name"] = str(rule.action.params.get("name") or rule.action.params.get("subagent_type") or "__fork__")
         return HookActionResult(
             success=True,
             action_type="subagent",
-            output={"message": message, "name": rule.action.params.get("name")},
+            output=output,
         )
 
 

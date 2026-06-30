@@ -248,6 +248,47 @@ def _validate_action_params(
         url = params.get("url")
         if not isinstance(url, str) or not url.startswith(("http://", "https://")):
             return _issue("http action requires http:// or https:// url", path, index, field="action.url", event=event, action_type=action_type)
+    if action_type == "subagent":
+        prompt = params.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
+            return _issue(
+                "subagent action requires prompt",
+                path,
+                index,
+                field="action.prompt",
+                event=event,
+                action_type=action_type,
+            )
+        if event in {"system.config_loaded", "system.hooks_loaded"}:
+            return _issue(
+                f"subagent action is unavailable during {event}",
+                path,
+                index,
+                field="event",
+                event=event,
+                action_type=action_type,
+            )
+        for key in ("subagent_type", "name", "model"):
+            value = params.get(key)
+            if value is not None and (not isinstance(value, str) or not value.strip()):
+                return _issue(
+                    f"subagent action {key} must be a non-empty string",
+                    path,
+                    index,
+                    field=f"action.{key}",
+                    event=event,
+                    action_type=action_type,
+                )
+        isolation = params.get("isolation")
+        if isolation is not None and isolation not in {"none", "worktree"}:
+            return _issue(
+                "subagent action isolation must be none or worktree",
+                path,
+                index,
+                field="action.isolation",
+                event=event,
+                action_type=action_type,
+            )
     return None
 
 

@@ -6,6 +6,7 @@ import threading
 from monkeycode.agent import AgentRunner
 from monkeycode.agent_tool import AgentTool, _SUB_AGENT_CONTEXT
 from monkeycode.config import AppConfig, SecretValue
+from monkeycode.hooks.engine import HookEngine
 from monkeycode.messages import StreamEvent, ToolCall
 from monkeycode.providers.openai import OpenAIProvider
 from monkeycode.session import ChatSession
@@ -123,6 +124,49 @@ def test_agent_tool_missing_prompt(tmp_path: Path) -> None:
 
     assert result.success is False
     assert result.error_type == "missing_prompt"
+
+
+def test_hook_agent_launches_in_background_without_inheriting_hooks(tmp_path: Path) -> None:
+    tool, manager, parent = make_tool(tmp_path)
+    parent.hook_engine = HookEngine()
+
+    result = tool.execute_hook(
+        {
+            "prompt": "inspect the hook event",
+            "subagent_type": "tester",
+            "name": "hook-worker",
+        },
+        ToolContext(tmp_path),
+    )
+
+    assert result.success is True
+    assert result.output["status"] == "async_launched"
+    task = manager.get(result.output["task_id"])
+    assert task is not None
+    assert task.runner.runner.hook_engine is None
+
+
+def test_hook_agent_reports_background_disabled(tmp_path: Path) -> None:
+    tool, _, _ = make_tool(tmp_path)
+    tool.bg_enabled = False
+
+    result = tool.execute_hook(
+        {"prompt": "inspect", "subagent_type": "tester"},
+        ToolContext(tmp_path),
+    )
+
+    assert result.success is False
+    assert result.error_type == "background_disabled"
+
+
+def test_regular_agent_inherits_parent_hooks(tmp_path: Path) -> None:
+    tool, _, parent = make_tool(tmp_path)
+    parent.hook_engine = HookEngine()
+    definition = tool.catalog.resolve("tester")
+
+    runner = tool._build_runner(definition, tmp_path, background=False)
+
+    assert runner.hook_engine is parent.hook_engine
 
 
 def test_agent_tool_definition_exposes_available_subagents(tmp_path: Path) -> None:

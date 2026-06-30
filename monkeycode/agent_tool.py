@@ -96,6 +96,29 @@ class AgentTool:
         self.parent = parent
 
     def execute(self, arguments: dict[str, Any], context: ToolContext) -> ToolResult:
+        return self._execute(
+            arguments,
+            context,
+            inherit_hooks=True,
+            force_background=False,
+        )
+
+    def execute_hook(self, arguments: dict[str, Any], context: ToolContext) -> ToolResult:
+        return self._execute(
+            arguments,
+            context,
+            inherit_hooks=False,
+            force_background=True,
+        )
+
+    def _execute(
+        self,
+        arguments: dict[str, Any],
+        context: ToolContext,
+        *,
+        inherit_hooks: bool,
+        force_background: bool,
+    ) -> ToolResult:
         if is_sub_agent_context():
             return _error("nested_agent_blocked", "Fork 子 Agent 不能再启动 Agent")
         if self.parent is None or self.parent.tool_executor is None:
@@ -112,7 +135,9 @@ class AgentTool:
         if isolation not in {"none", "worktree"}:
             return _error("invalid_isolation", f"unknown isolation: {isolation}")
 
-        background = bool(arguments.get("run_in_background") or definition.background or definition.is_fork())
+        background = force_background or bool(
+            arguments.get("run_in_background") or definition.background or definition.is_fork()
+        )
         if background and not self.bg_enabled:
             return _error("background_disabled", "SubAgent background execution is disabled")
 
@@ -153,6 +178,7 @@ class AgentTool:
                 background=background,
                 model=requested_model,
                 worktree_lease=lease,
+                inherit_hooks=inherit_hooks,
             )
         except Exception as exc:
             if lease is not None:
@@ -180,6 +206,7 @@ class AgentTool:
         background: bool,
         model: str = "inherit",
         worktree_lease=None,
+        inherit_hooks: bool = True,
     ) -> AgentRunner:
         parent_executor = self.parent.tool_executor
         all_names = parent_executor.registry.names()
@@ -239,7 +266,7 @@ class AgentTool:
             system_prompt = f"{system_prompt.rstrip()}\n\n{isolation_prompt}".strip()
             memory_store = MemoryStore(workspace_root, self.parent.user_home)
             skill_catalog = SkillCatalog.load(workspace_root)
-        hook_engine = self.parent.hook_engine
+        hook_engine = self.parent.hook_engine if inherit_hooks else None
         isolated_hook_engine = None
         if worktree_lease is not None and hook_engine is not None:
             isolated_hook_engine = HookEngine(

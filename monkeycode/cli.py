@@ -114,7 +114,14 @@ def main(argv: list[str] | None = None) -> int:
         hook_config = load_hook_config(workspace_root)
         for issue in hook_config.issues:
             print(f"Hook config warning: {issue.format()}", file=sys.stderr)
-        hook_engine = HookEngine(hook_config, tool_executor=tool_executor)
+        hook_engine = HookEngine(
+            hook_config,
+            tool_executor=tool_executor,
+            subagent_launcher=lambda arguments: agent_tool.execute_hook(
+                arguments,
+                tool_executor.context,
+            ),
+        )
         hook_engine.dispatch(
             "system.config_loaded",
             {

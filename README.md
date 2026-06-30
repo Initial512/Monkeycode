@@ -330,7 +330,7 @@ mcp_servers:
 
 ### Hooks
 
-Hook 可以在会话、轮次、消息和工具事件发生时执行 `command`、`prompt` 或 `http` 动作。`subagent` 动作类型目前可以配置和记录，但尚未连接到真实子 Agent 执行。
+Hook 可以在会话、轮次、消息和工具事件发生时执行 `command`、`prompt`、`http` 或 `subagent` 动作。Hook 子 Agent 始终在后台运行，不阻塞原事件，并且不会继承父 Agent 的 Hooks。
 
 配置位置：
 
@@ -359,6 +359,22 @@ hooks:
       target: tool_result
       content: "该命令命中项目安全策略，请改用更安全的操作。"
 ```
+
+工具失败后启动子 Agent：
+
+```yaml
+hooks:
+  - id: investigate-tool-error
+    event: tool.error
+    action:
+      type: subagent
+      prompt: "分析本次工具失败并给出修复建议"
+      subagent_type: explore
+      name: hook-error-investigator
+      isolation: none
+```
+
+MonkeyCode 会把经过脱敏和长度限制的事件上下文附加到子 Agent prompt。启动结果会记录 `task_id`；启动失败只写入 Hook 结果和日志，不阻断主流程。
 
 ## 项目指令、会话与记忆
 
@@ -419,7 +435,6 @@ python -m compileall -q monkeycode tests
 - MCP 当前以工具接入为主，不支持 Resources、Prompts 和 Sampling。
 - 没有内置浏览器、网络搜索、向量索引或代码语义索引。
 - worktree 隔离依赖 Git，非 Git 项目无法使用。
-- Hook 的 `subagent` 动作尚未连接到真实子 Agent 执行。
 
 ## License
 

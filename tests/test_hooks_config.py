@@ -105,6 +105,57 @@ hooks:
     assert any("cannot run in background" in issue.message for issue in config.issues)
 
 
+def test_load_hook_config_requires_subagent_prompt(tmp_path: Path) -> None:
+    project = write(
+        tmp_path / "hooks.yaml",
+        """
+hooks:
+  - event: tool.error
+    action:
+      type: subagent
+      subagent_type: explore
+""",
+    )
+
+    config = load_hook_config(tmp_path, user_path=tmp_path / "missing.yaml", project_path=project)
+
+    assert config.rules == []
+    assert any("subagent action requires prompt" in issue.message for issue in config.issues)
+
+
+def test_load_hook_config_validates_subagent_isolation_and_lifecycle(tmp_path: Path) -> None:
+    project = write(
+        tmp_path / "hooks.yaml",
+        """
+hooks:
+  - event: tool.error
+    action:
+      type: subagent
+      prompt: investigate
+      isolation: container
+  - event: system.config_loaded
+    action:
+      type: subagent
+      prompt: investigate
+  - event: tool.error
+    action:
+      type: subagent
+      prompt: investigate
+      subagent_type: explore
+      name: hook-investigator
+      isolation: worktree
+""",
+    )
+
+    config = load_hook_config(tmp_path, user_path=tmp_path / "missing.yaml", project_path=project)
+
+    assert len(config.rules) == 1
+    assert config.rules[0].action.params["subagent_type"] == "explore"
+    assert len(config.issues) == 2
+    assert any("isolation must be none or worktree" in issue.message for issue in config.issues)
+    assert any("unavailable during system.config_loaded" in issue.message for issue in config.issues)
+
+
 def test_load_hook_config_preserves_user_project_local_order(tmp_path: Path) -> None:
     user = write(
         tmp_path / "user.yaml",

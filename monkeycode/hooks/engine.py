@@ -27,12 +27,17 @@ class HookEngine:
         config: HookConfig | None = None,
         *,
         tool_executor: Any = None,
+        subagent_launcher: Any = None,
         logger: logging.Logger | None = None,
         max_workers: int = 4,
     ) -> None:
         self.config = config or HookConfig()
         self.logger = logger or logging.getLogger("monkeycode.hooks")
-        self.runner = HookActionRunner(tool_executor=tool_executor, logger=self.logger)
+        self.runner = HookActionRunner(
+            tool_executor=tool_executor,
+            subagent_launcher=subagent_launcher,
+            logger=self.logger,
+        )
         self._once_executed: set[str] = set()
         self._prompt_buffer = HookPromptBuffer()
         self._lock = threading.RLock()
