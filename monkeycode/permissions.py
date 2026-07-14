@@ -282,7 +282,7 @@ class PathSandbox:
                 continue
             try:
                 if request.tool_name == "write_file":
-                    _resolve_writable_path(guard, value)
+                    guard.resolve_writable(value)
                 else:
                     guard.resolve(value)
             except WorkspaceError as exc:
@@ -543,15 +543,6 @@ def _risk_summary(tool_name: str, policy: ToolPolicy) -> str:
     if policy.has_side_effects:
         return "may change workspace state"
     return "read-only workspace access"
-
-
-def _resolve_writable_path(guard: Any, path: str) -> Path:
-    raw_path = Path(path)
-    candidate = raw_path if raw_path.is_absolute() else guard.workspace_root / raw_path
-    if candidate.exists():
-        return guard.resolve(candidate)
-    parent = guard.resolve(candidate.parent)
-    return parent / candidate.name
 
 
 def _normalize_command(command: str) -> str:

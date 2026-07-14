@@ -21,10 +21,13 @@ from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.document import Document
 from prompt_toolkit.formatted_text import ANSI, FormattedText
 from prompt_toolkit.key_binding import KeyBindings
+from prompt_toolkit.key_binding.bindings.mouse import load_mouse_bindings
 from prompt_toolkit.layout.containers import HSplit, VerticalAlign, Window
 from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
 from prompt_toolkit.layout.dimension import Dimension
 from prompt_toolkit.layout import DynamicContainer
+from prompt_toolkit.keys import Keys
+from prompt_toolkit.mouse_events import MouseEventType
 from prompt_toolkit.styles import Style
 
 from monkeycode.agent import AgentRunner
@@ -999,6 +1002,39 @@ class _SlashCommandSuggest(AutoSuggest):
         return Suggestion(completed[len(text) :])
 
 
+def _redirect_input_scroll_to_transcript(input_window: Window, transcript_window: Window) -> None:
+    """Keep the input focused while making its wheel events scroll chat history."""
+    original_mouse_handler = input_window._mouse_handler
+
+    def mouse_handler(mouse_event):
+        if mouse_event.event_type == MouseEventType.SCROLL_UP:
+            transcript_window._scroll_up()
+            return None
+        if mouse_event.event_type == MouseEventType.SCROLL_DOWN:
+            transcript_window._scroll_down()
+            return None
+        return original_mouse_handler(mouse_event)
+
+    input_window._mouse_handler = mouse_handler
+
+
+def _vt_mouse_wheel_event_type(data: str) -> MouseEventType | None:
+    """Extract wheel direction from VT100, SGR, or urxvt mouse packets."""
+    try:
+        if data.startswith("\x1b[<"):
+            code = int(data[3:].split(";", 1)[0])
+        elif len(data) >= 4 and data[2] == "M":
+            code = ord(data[3]) - 32
+        else:
+            code = int(data[2:].split(";", 1)[0])
+    except (IndexError, ValueError):
+        return None
+
+    if not code & 64:
+        return None
+    return MouseEventType.SCROLL_DOWN if code & 1 else MouseEventType.SCROLL_UP
+
+
 class PersistentTui:
     """单实例全屏 TUI：固定顶部、可伸缩对话区和固定底部输入区。"""
 
@@ -1048,6 +1084,39 @@ class PersistentTui:
         def _cycle_permissions(event) -> None:
             if self.tool_executor is not None:
                 _cycle_permission_mode(self.tool_executor)
+
+        @bindings.add(Keys.ScrollUp, eager=True)
+        def _scroll_transcript_up(event) -> None:
+            self._scroll_transcript(MouseEventType.SCROLL_UP)
+
+        @bindings.add(Keys.ScrollDown, eager=True)
+        def _scroll_transcript_down(event) -> None:
+            self._scroll_transcript(MouseEventType.SCROLL_DOWN)
+
+        # Windows Terminal can downgrade wheel input to plain Up/Down key
+        # presses. This prompt is single-line, so reserve those keys for the
+        # conversation transcript instead of recalling sent messages.
+        @bindings.add(Keys.Up, eager=True)
+        def _scroll_transcript_with_up(event) -> None:
+            self._scroll_transcript(MouseEventType.SCROLL_UP)
+
+        @bindings.add(Keys.Down, eager=True)
+        def _scroll_transcript_with_down(event) -> None:
+            self._scroll_transcript(MouseEventType.SCROLL_DOWN)
+
+        default_vt_mouse_handler = next(
+            binding.handler
+            for binding in load_mouse_bindings().bindings
+            if binding.keys == (Keys.Vt100MouseEvent,)
+        )
+
+        @bindings.add(Keys.Vt100MouseEvent, eager=True)
+        def _route_vt_mouse_wheel(event):
+            event_type = _vt_mouse_wheel_event_type(event.data)
+            if event_type is not None:
+                self._scroll_transcript(event_type)
+                return None
+            return default_vt_mouse_handler(event)
 
         def message() -> FormattedText:
             columns, _ = shutil.get_terminal_size(fallback=(80, 24))
@@ -1142,6 +1211,10 @@ class PersistentTui:
             wrap_lines=True,
             always_hide_cursor=True,
         )
+        _redirect_input_scroll_to_transcript(
+            session.layout.current_window,
+            transcript_window,
+        )
         session.layout.container = HSplit(
             [
                 DynamicContainer(header),
@@ -1154,6 +1227,14 @@ class PersistentTui:
         session.app.full_screen = True
         session.app.renderer.full_screen = True
         return session
+
+    def _scroll_transcript(self, event_type: MouseEventType) -> None:
+        """Route wheel events to chat history instead of prompt history."""
+        transcript_window = self._session.layout.container.children[1]
+        if event_type == MouseEventType.SCROLL_UP:
+            transcript_window._scroll_up()
+        elif event_type == MouseEventType.SCROLL_DOWN:
+            transcript_window._scroll_down()
 
     def _accept_input(self, buffer: Buffer) -> bool:
         text = buffer.text

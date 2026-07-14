@@ -9,6 +9,9 @@ from prompt_toolkit.completion import CompleteEvent
 from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.document import Document
 from prompt_toolkit.input.defaults import create_pipe_input
+from prompt_toolkit.keys import Keys
+from prompt_toolkit.mouse_events import MouseButton, MouseEvent, MouseEventType
+from prompt_toolkit.data_structures import Point
 from prompt_toolkit.output import DummyOutput
 from monkeycode.config import AppConfig, SecretValue
 from monkeycode.errors import AuthenticationError
@@ -1141,3 +1144,100 @@ def test_persistent_tui_routes_input_and_output_through_transcript() -> None:
         assert "You > hello" in screen._transcript_buffer.text
         assert "[tool] done" in screen._transcript_buffer.text
         assert "\033" not in screen._transcript_buffer.text
+
+
+def test_persistent_tui_routes_input_mouse_wheel_to_transcript(monkeypatch) -> None:
+    with create_pipe_input() as pipe_input:
+        screen = tui.PersistentTui(
+            config(),
+            None,
+            tui.Registry(),
+            mode_getter=lambda: tui.AgentMode.EXECUTE,
+            prompt_input=pipe_input,
+            prompt_output=DummyOutput(),
+        )
+        calls = []
+        monkeypatch.setattr(screen._session.layout.container.children[1], "_scroll_up", lambda: calls.append("up"))
+        monkeypatch.setattr(screen._session.layout.container.children[1], "_scroll_down", lambda: calls.append("down"))
+        input_window = screen._session.layout.current_window
+
+        input_window._mouse_handler(
+            MouseEvent(Point(0, 0), MouseEventType.SCROLL_UP, MouseButton.NONE, frozenset())
+        )
+        input_window._mouse_handler(
+            MouseEvent(Point(0, 0), MouseEventType.SCROLL_DOWN, MouseButton.NONE, frozenset())
+        )
+
+        assert calls == ["up", "down"]
+
+
+def test_persistent_tui_routes_generic_wheel_events_to_transcript(monkeypatch) -> None:
+    with create_pipe_input() as pipe_input:
+        screen = tui.PersistentTui(
+            config(),
+            None,
+            tui.Registry(),
+            mode_getter=lambda: tui.AgentMode.EXECUTE,
+            prompt_input=pipe_input,
+            prompt_output=DummyOutput(),
+        )
+        transcript = screen._session.layout.container.children[1]
+        calls = []
+        monkeypatch.setattr(transcript, "_scroll_up", lambda: calls.append("up"))
+        monkeypatch.setattr(transcript, "_scroll_down", lambda: calls.append("down"))
+        bindings = screen._session.app.key_bindings.get_bindings_for_keys((Keys.ScrollUp,))
+        next(binding for binding in bindings if binding.eager()).handler(None)
+        bindings = screen._session.app.key_bindings.get_bindings_for_keys((Keys.ScrollDown,))
+        next(binding for binding in bindings if binding.eager()).handler(None)
+
+        assert calls == ["up", "down"]
+
+
+def test_persistent_tui_routes_up_down_keys_to_transcript(monkeypatch) -> None:
+    with create_pipe_input() as pipe_input:
+        screen = tui.PersistentTui(
+            config(),
+            None,
+            tui.Registry(),
+            mode_getter=lambda: tui.AgentMode.EXECUTE,
+            prompt_input=pipe_input,
+            prompt_output=DummyOutput(),
+        )
+        transcript = screen._session.layout.container.children[1]
+        calls = []
+        monkeypatch.setattr(transcript, "_scroll_up", lambda: calls.append("up"))
+        monkeypatch.setattr(transcript, "_scroll_down", lambda: calls.append("down"))
+        bindings = screen._session.app.key_bindings.get_bindings_for_keys((Keys.Up,))
+        next(binding for binding in bindings if binding.eager()).handler(None)
+        bindings = screen._session.app.key_bindings.get_bindings_for_keys((Keys.Down,))
+        next(binding for binding in bindings if binding.eager()).handler(None)
+
+        assert calls == ["up", "down"]
+
+
+def test_persistent_tui_routes_vt100_mouse_wheel_to_transcript(monkeypatch) -> None:
+    with create_pipe_input() as pipe_input:
+        screen = tui.PersistentTui(
+            config(),
+            None,
+            tui.Registry(),
+            mode_getter=lambda: tui.AgentMode.EXECUTE,
+            prompt_input=pipe_input,
+            prompt_output=DummyOutput(),
+        )
+        transcript = screen._session.layout.container.children[1]
+        calls = []
+        monkeypatch.setattr(transcript, "_scroll_up", lambda: calls.append("up"))
+        monkeypatch.setattr(transcript, "_scroll_down", lambda: calls.append("down"))
+        bindings = screen._session.app.key_bindings.get_bindings_for_keys((Keys.Vt100MouseEvent,))
+        handler = next(binding.handler for binding in bindings if binding.eager())
+        handler(SimpleNamespace(data="\x1b[<64;10;10M"))
+        handler(SimpleNamespace(data="\x1b[<65;10;10M"))
+
+        assert calls == ["up", "down"]
+
+
+def test_vt_mouse_wheel_event_type_detects_only_wheel_packets() -> None:
+    assert tui._vt_mouse_wheel_event_type("\x1b[<64;10;10M") == MouseEventType.SCROLL_UP
+    assert tui._vt_mouse_wheel_event_type("\x1b[<65;10;10M") == MouseEventType.SCROLL_DOWN
+    assert tui._vt_mouse_wheel_event_type("\x1b[<0;10;10M") is None

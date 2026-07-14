@@ -81,7 +81,7 @@ api_key: ${MONKEYCODE_API_KEY}
     assert config.api_key.get_secret_value() == "sk-from-dotenv"
 
 
-def test_environment_takes_precedence_over_dotenv(tmp_path: Path, monkeypatch) -> None:
+def test_dotenv_takes_precedence_over_stale_environment(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("MONKEYCODE_API_KEY", "sk-from-environment")
     (tmp_path / ".env").write_text(
         "MONKEYCODE_API_KEY=sk-from-dotenv\n",
@@ -99,7 +99,7 @@ api_key: ${MONKEYCODE_API_KEY}
 
     config = load_config(path)
 
-    assert config.api_key.get_secret_value() == "sk-from-environment"
+    assert config.api_key.get_secret_value() == "sk-from-dotenv"
 
 
 def test_rejects_missing_api_key_environment_variable(tmp_path: Path, monkeypatch) -> None:

@@ -81,7 +81,7 @@ class WriteFileTool:
         content = arguments["content"]
         encoding = arguments.get("encoding", "utf-8")
         try:
-            target = WorkspaceGuard(context.workspace_root).resolve(path)
+            target = WorkspaceGuard(context.workspace_root).resolve_writable(path)
             if target.exists() and target.is_dir():
                 return _failure(self.name, "is_directory", f"path is a directory: {path}")
             target.parent.mkdir(parents=True, exist_ok=True)

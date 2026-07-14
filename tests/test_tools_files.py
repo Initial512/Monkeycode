@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from monkeycode.messages import ToolCall
 from monkeycode.permissions import PermissionMode
 from monkeycode.tools.executor import ToolExecutor
@@ -37,6 +39,37 @@ def test_file_tools_reject_workspace_escape(tmp_path: Path) -> None:
 
     assert result.success is False
     assert result.error_type == "path_outside_workspace"
+
+
+def test_file_tools_reject_symlink_escape_without_touching_outside_file(tmp_path: Path) -> None:
+    outside = tmp_path.parent / "file-tools-outside"
+    outside.mkdir(exist_ok=True)
+    secret = outside / "secret.txt"
+    secret.write_text("secret", encoding="utf-8")
+    linked_file = tmp_path / "linked-secret.txt"
+    linked_dir = tmp_path / "linked-outside"
+    try:
+        linked_file.symlink_to(secret)
+        linked_dir.symlink_to(outside, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"symlink is not available in this environment: {exc}")
+
+    tool_executor = executor(tmp_path)
+    read = tool_executor.execute(call("read_file", '{"path":"linked-secret.txt"}'))
+    edit = tool_executor.execute(
+        call("edit_file", '{"path":"linked-secret.txt","old_text":"secret","new_text":"changed"}')
+    )
+    write = tool_executor.execute(
+        call("write_file", '{"path":"linked-outside/new.txt","content":"blocked"}')
+    )
+
+    assert [read.error_type, edit.error_type, write.error_type] == [
+        "path_outside_workspace",
+        "path_outside_workspace",
+        "path_outside_workspace",
+    ]
+    assert secret.read_text(encoding="utf-8") == "secret"
+    assert not (outside / "new.txt").exists()
 
 
 def test_read_file_rejects_directory(tmp_path: Path) -> None:

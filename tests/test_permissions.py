@@ -224,6 +224,25 @@ def test_allow_mode_does_not_bypass_sandbox(tmp_path: Path) -> None:
     assert result.denial_result.metadata["permission_layer"] == "sandbox"
 
 
+def test_session_allow_rule_and_human_allow_cannot_bypass_sandbox(tmp_path: Path) -> None:
+    store = PermissionRuleStore.empty(tmp_path)
+    store.add_session_rule("write_file", "../secret.txt", PermissionAction.ALLOW)
+    prompter = ScriptedPrompter(HumanDecision.ALLOW_ONCE)
+    permission = manager(tmp_path, prompter=prompter, store=store)
+
+    result = permission.authorize(
+        "write_file",
+        {"path": "../secret.txt", "content": "blocked"},
+        WRITE_POLICY,
+        tmp_path,
+    )
+
+    assert result.allowed is False
+    assert result.denial_result is not None
+    assert result.denial_result.metadata["permission_layer"] == "sandbox"
+    assert prompter.requests == []
+
+
 def test_allow_once_only_affects_current_call(tmp_path: Path) -> None:
     prompter = ScriptedPrompter(HumanDecision.ALLOW_ONCE, HumanDecision.DENY)
     permission = manager(tmp_path, prompter=prompter)

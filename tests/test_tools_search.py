@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from monkeycode.messages import ToolCall
 from monkeycode.tools.executor import ToolExecutor
 from monkeycode.tools.registry import ToolRegistry
@@ -51,6 +53,27 @@ def test_search_code_finds_text_regex_and_path_pattern(tmp_path: Path) -> None:
     assert text.output["matches"][0]["path"] == "src/a.py"
     assert regex.success is True
     assert regex.output["count"] == 1
+
+
+def test_search_code_skips_file_linked_outside_workspace(tmp_path: Path) -> None:
+    outside = tmp_path.parent / "search-tools-outside"
+    outside.mkdir(exist_ok=True)
+    secret = outside / "secret.py"
+    secret.write_text("SECRET_TOKEN = 'outside'\n", encoding="utf-8")
+    link = tmp_path / "linked-secret.py"
+    try:
+        link.symlink_to(secret)
+    except OSError as exc:
+        pytest.skip(f"symlink is not available in this environment: {exc}")
+
+    tool_executor = executor(tmp_path)
+    found = tool_executor.execute(call("find_files", '{"pattern":"*.py"}'))
+    result = tool_executor.execute(call("search_code", '{"query":"SECRET_TOKEN"}'))
+
+    assert found.success is True
+    assert found.output["count"] == 0
+    assert result.success is True
+    assert result.output["count"] == 0
 
 
 def test_search_tool_descriptions_explain_selection_boundaries() -> None:

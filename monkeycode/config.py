@@ -160,7 +160,9 @@ def _load_dotenv(path: Path) -> None:
         if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
             value = value[1:-1]
         if value:
-            os.environ.setdefault(name, value)
+            # A project-local .env is the configuration explicitly selected by
+            # this config file. Let it replace stale inherited shell values.
+            os.environ[name] = value
 
 
 def _expand_api_key(value: str, config_path: Path) -> str:
